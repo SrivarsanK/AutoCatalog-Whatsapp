@@ -27,7 +27,7 @@ pub enum StorageError {
     #[error("failed to create database directory: {0}")]
     Io(#[from] std::io::Error),
     #[error(
-        "found {0} legacy pending webhook message(s) without an owning phone_id; drain them on the previous version or explicitly assign their verified phone_id (`UPDATE processed_messages SET phone_id = '<PHONE_ID>' WHERE status = 'pending' AND phone_id = ''`) before starting"
+        "found {0} legacy pending webhook message(s) without an owning phone_id; either assign their verified owner (`UPDATE processed_messages SET phone_id = '<PHONE_ID>' WHERE status = 'pending' AND phone_id = ''`) or clear abandoned test rows (`DELETE FROM processed_messages WHERE status = 'pending' AND phone_id = ''`) before starting live recovery"
     )]
     UnownedPendingMigration(usize),
 }
@@ -38,10 +38,24 @@ pub enum StorageError {
 pub struct StateStore {
     conn: Arc<Mutex<Connection>>,
     claim_counter: Arc<AtomicU64>,
+    max_language_rows: Option<usize>,
 }
 
 impl StateStore {
     pub fn open(path: &str) -> Result<Self, StorageError> {
+        Self::open_with_language_cap(path, None)
+    }
+
+    /// Open a bounded in-memory SQLite store (used to isolate unauthenticated simulator
+    /// sessions from the live production database while capping total retained rows).
+    pub fn open_ephemeral_bounded(max_language_rows: usize) -> Result<Self, StorageError> {
+        Self::open_with_language_cap(":memory:", Some(max_language_rows.max(1)))
+    }
+
+    fn open_with_language_cap(
+        path: &str,
+        max_language_rows: Option<usize>,
+    ) -> Result<Self, StorageError> {
         let conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
@@ -88,6 +102,7 @@ impl StateStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             claim_counter: Arc::new(AtomicU64::new(0)),
+            max_language_rows,
         })
     }
 
@@ -118,6 +133,7 @@ impl StateStore {
         let conn = Arc::clone(&self.conn);
         let key = hash_sender(sender);
         let now = unix_now_secs();
+        let max_rows = self.max_language_rows;
         tokio::task::spawn_blocking(move || {
             let guard = conn
                 .lock()
@@ -130,6 +146,18 @@ impl StateStore {
                      updated_at = excluded.updated_at",
                 params![key, lang.as_code(), now],
             )?;
+            if let Some(cap) = max_rows {
+                let cap_i64 = i64::try_from(cap).unwrap_or(i64::MAX);
+                let _ = guard.execute(
+                    "DELETE FROM user_languages
+                     WHERE sender_hash NOT IN (
+                         SELECT sender_hash FROM user_languages
+                         ORDER BY updated_at DESC, rowid DESC
+                         LIMIT ?1
+                     )",
+                    params![cap_i64],
+                )?;
+            }
             Ok(())
         })
         .await
@@ -205,6 +233,7 @@ impl StateStore {
 
     /// Load unfinished (`status = 'pending'`) webhook messages belonging strictly to `phone_id`
     /// in insertion order so a restart recovers only this business number's accepted work.
+    /// Fails closed if legacy pending rows exist with an empty `phone_id` so they are never silently excluded.
     pub async fn load_pending_messages(
         &self,
         phone_id: &str,
@@ -215,6 +244,21 @@ impl StateStore {
             let guard = conn
                 .lock()
                 .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+
+            if !owner_phone_id.is_empty() {
+                let unowned_pending: i64 = guard.query_row(
+                    "SELECT COUNT(*) FROM processed_messages
+                     WHERE status = 'pending' AND phone_id = '' AND sender != ''",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if unowned_pending > 0 {
+                    return Err(StorageError::UnownedPendingMigration(
+                        usize::try_from(unowned_pending).unwrap_or(usize::MAX),
+                    ));
+                }
+            }
+
             let mut stmt = guard.prepare(
                 "SELECT message_id, sender, body
                  FROM processed_messages
@@ -290,19 +334,6 @@ fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageErr
             "ALTER TABLE processed_messages ADD COLUMN completed_at INTEGER",
             [],
         )?;
-    }
-
-    // Refuse silent exclusion of legacy pending rows that lack an owning phone_id.
-    let unowned_pending: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM processed_messages
-         WHERE status = 'pending' AND phone_id = '' AND sender != ''",
-        [],
-        |row| row.get(0),
-    )?;
-    if unowned_pending > 0 {
-        return Err(StorageError::UnownedPendingMigration(
-            usize::try_from(unowned_pending).unwrap_or(usize::MAX),
-        ));
     }
     Ok(())
 }

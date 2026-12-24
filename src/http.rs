@@ -13,7 +13,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tower_http::trace::TraceLayer;
 
 use crate::bot::{BotEngine, DispatchContext};
@@ -61,6 +61,7 @@ pub struct WebhookDispatcher {
     transport: Arc<dyn WhatsAppTransport>,
     semaphore: Arc<Semaphore>,
     sender_queues: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedMessage>>>>,
+    sender_intake_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     halted_senders: Arc<StdMutex<HashSet<String>>>,
     in_flight: Arc<AtomicUsize>,
     drained: Arc<Notify>,
@@ -79,10 +80,64 @@ impl WebhookDispatcher {
             transport,
             semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
             sender_queues: Arc::new(StdMutex::new(HashMap::new())),
+            sender_intake_locks: Arc::new(StdMutex::new(HashMap::new())),
             halted_senders: Arc::new(StdMutex::new(HashSet::new())),
             in_flight: Arc::new(AtomicUsize::new(0)),
             drained: Arc::new(Notify::new()),
         }
+    }
+
+    /// Serialize SQLite inbox persistence and FIFO worker dispatch per sender so overlapping
+    /// deliveries for the same customer always execute in exact committed insertion order.
+    pub async fn enqueue_and_dispatch(
+        &self,
+        message_id: Option<String>,
+        owner_phone_id: &str,
+        sender: String,
+        text: String,
+        ttl_secs: i64,
+    ) -> Result<bool, crate::storage::StorageError> {
+        let sender_lock = {
+            let mut locks = self
+                .sender_intake_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                locks
+                    .entry(sender.clone())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+
+        let _intake_guard = sender_lock.lock().await;
+
+        let accepted = if let Some(ref msg_id) = message_id {
+            self.storage
+                .enqueue_webhook_message(msg_id, owner_phone_id, &sender, &text, ttl_secs)
+                .await?
+        } else {
+            true
+        };
+
+        if accepted {
+            self.dispatch_with_context(message_id, sender.clone(), text, DispatchContext::Live);
+        }
+
+        drop(_intake_guard);
+        drop(sender_lock);
+
+        // Clean up idle per-sender intake lock entry when no other concurrent caller holds it.
+        let mut locks = self
+            .sender_intake_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = locks.get(&sender)
+            && Arc::strong_count(existing) == 1
+        {
+            locks.remove(&sender);
+        }
+
+        Ok(accepted)
     }
 
     /// Dispatch a live message in strict FIFO order for its sender while allowing distinct
@@ -140,6 +195,9 @@ impl WebhookDispatcher {
 
         let dispatcher = self.clone();
         tokio::spawn(async move {
+            let mut last_recovered_send: Option<Instant> = None;
+            let recovery_gap = dispatcher.bot.recovery_send_interval();
+
             loop {
                 let next_msg = match rx.try_recv() {
                     Ok(m) => Some(m),
@@ -164,10 +222,13 @@ impl WebhookDispatcher {
                     break;
                 };
 
-                // Acquire per-sender recovered quota BEFORE taking a shared concurrency permit
-                // so a paced sender never stalls live traffic for other senders.
-                if msg.context == DispatchContext::Recovered {
-                    dispatcher.bot.wait_for_recovered_sender(&msg.sender).await;
+                // Pace recovered messages from the actual completion time of the previous send
+                // BEFORE acquiring a shared worker permit so sleeping never starves other senders.
+                if msg.context == DispatchContext::Recovered
+                    && let Some(prev) = last_recovered_send
+                    && let Some(wait) = recovery_gap.checked_sub(prev.elapsed())
+                {
+                    tokio::time::sleep(wait).await;
                 }
 
                 let mut completion_failed = false;
@@ -183,6 +244,9 @@ impl WebhookDispatcher {
                             msg.context,
                         )
                         .await;
+                    if msg.context == DispatchContext::Recovered {
+                        last_recovered_send = Some(Instant::now());
+                    }
                     if let Some(ref msg_id) = msg.message_id
                         && !dispatcher.mark_completed_with_retries(msg_id).await
                     {
@@ -290,6 +354,7 @@ impl WebhookDispatcher {
 pub struct AppState {
     pub config: Arc<Config>,
     pub bot: Arc<BotEngine>,
+    pub simulator_bot: Arc<BotEngine>,
     pub catalog: Arc<CatalogStore>,
     pub storage: StateStore,
     pub transport_kind: TransportKind,
@@ -580,6 +645,13 @@ async fn receive_webhook_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
 
+    // Refuse live webhook intake before persisting to SQLite when transport cannot deliver
+    // so non-delivery/dry-run instances never take ownership or suppress Meta retries.
+    if state.transport_kind != TransportKind::MetaCloud {
+        tracing::warn!("Rejected POST /webhook because active transport is dry_run (non-delivery)");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
     let payload: WebhookPayload = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(err) => {
@@ -615,34 +687,33 @@ async fn receive_webhook_handler(
             None => msg.destination_phone_id.as_deref().unwrap_or(""),
         };
 
-        if let Some(ref msg_id) = msg.id {
-            match state
-                .storage
-                .enqueue_webhook_message(
-                    msg_id,
-                    owner_phone_id,
-                    &msg.from,
-                    &msg.text,
-                    MESSAGE_DEDUP_TTL_SECS,
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::debug!(message_id = %msg_id, "Skipping duplicate retried message");
-                    continue;
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "Failed to persist pending webhook message; asking Meta to retry"
-                    );
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
+        let msg_id_for_log = msg.id.clone();
+        match state
+            .dispatcher
+            .enqueue_and_dispatch(
+                msg.id,
+                owner_phone_id,
+                msg.from,
+                msg.text,
+                MESSAGE_DEDUP_TTL_SECS,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    message_id = msg_id_for_log.as_deref().unwrap_or(""),
+                    "Skipping duplicate retried message"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "Failed to persist pending webhook message; asking Meta to retry"
+                );
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
-
-        state.dispatcher.dispatch(msg.id, msg.from, msg.text);
     }
 
     // Acknowledge Meta immediately (<5ms) after durable SQLite enqueue and worker handoff.
@@ -837,7 +908,7 @@ async fn simulate_handler(
 
     let mem_transport = MemoryTransport::new();
     let outcome = state
-        .bot
+        .simulator_bot
         .handle_message_with_context(
             &sender_key,
             &req.message,

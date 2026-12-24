@@ -68,9 +68,8 @@ impl BotEngine {
         &self.default_reply_mode
     }
 
-    /// Wait for per-sender quota prior to acquiring a shared worker concurrency permit.
-    pub async fn wait_for_recovered_sender(&self, sender: &str) {
-        self.sender_limiter.wait_until_ready(sender).await;
+    pub fn recovery_send_interval(&self) -> std::time::Duration {
+        self.sender_limiter.min_interval()
     }
 
     pub async fn handle_message(

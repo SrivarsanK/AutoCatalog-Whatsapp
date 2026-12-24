@@ -684,7 +684,8 @@ async fn sqlite_migrates_legacy_schema_and_paces_recovered_messages() {
     );
     assert_eq!(transport.take_replies().len(), 2);
 
-    // Also verify refusing startup when legacy pending rows exist without an owning phone_id.
+    // Verify non-replaying startup opens a DB containing unowned legacy pending rows cleanly,
+    // while live MetaCloud recovery refuses startup with explicit UnownedPendingMigration guidance.
     {
         let tmp_unowned = tempfile::NamedTempFile::new().expect("temp unowned db");
         let unowned_path = tmp_unowned.path().to_string_lossy().to_string();
@@ -703,9 +704,11 @@ async fn sqlite_migrates_legacy_schema_and_paces_recovered_messages() {
         .expect("seed unowned pending row");
         drop(conn);
 
-        let err = StateStore::open(&unowned_path)
-            .err()
-            .expect("must refuse startup when legacy pending rows lack phone_id");
+        let opened = StateStore::open(&unowned_path)
+            .expect("non-replaying open must succeed even when unowned rows exist");
+        let err = opened.load_pending_messages("phone_1").await.expect_err(
+            "live recovery must refuse silent exclusion of unowned legacy pending rows",
+        );
         assert!(matches!(
             err,
             autocatalog_whatsapp::storage::StorageError::UnownedPendingMigration(1)
@@ -775,7 +778,8 @@ async fn webhook_routes_enforce_security_ordered_batch_and_idempotent_dedup() {
 
     let state = AppState {
         config: Arc::new(cfg),
-        bot,
+        bot: Arc::clone(&bot),
+        simulator_bot: bot,
         catalog,
         storage,
         transport_kind: TransportKind::MetaCloud,
@@ -979,6 +983,7 @@ async fn simulator_isolates_admin_alerts_and_hides_upstream_sheet_url() {
     let state = AppState {
         config: Arc::new(cfg),
         bot: Arc::clone(&bot),
+        simulator_bot: Arc::clone(&bot),
         catalog,
         storage,
         transport_kind: TransportKind::DryRun,
@@ -1064,9 +1069,25 @@ async fn simulator_isolates_admin_alerts_and_hides_upstream_sheet_url() {
 
 #[tokio::test]
 async fn simulator_ui_health_and_api_work_without_meta_credentials() {
-    let cfg = test_config_with(&[("SIMULATOR_ONLY", "true"), ("DB_PATH", ":memory:")])
-        .expect("simulator_only config");
+    // Even if stale WA_TOKEN/PHONE_ID remain in env, SIMULATOR_ONLY must enforce DryRunTransport
+    // and never touch the production DB or send live Meta requests.
+    let tmp_prod_db = tempfile::NamedTempFile::new().expect("temp prod db");
+    let prod_db_path = tmp_prod_db.path().to_string_lossy().to_string();
+    let cfg = test_config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", &prod_db_path),
+        ("APP_SECRET", "sim-only-secret"),
+        ("WA_TOKEN", "stale-live-token"),
+        ("PHONE_ID", "stale-phone-id"),
+    ])
+    .expect("simulator_only config");
     let state = autocatalog_whatsapp::build_app_state(cfg).expect("app state");
+    assert_eq!(
+        state.transport_kind,
+        TransportKind::DryRun,
+        "SIMULATOR_ONLY must never acquire live MetaCloud transport"
+    );
+    let prod_storage_ref = state.storage.clone();
     let app = build_router(state);
 
     let root = app
@@ -1100,7 +1121,9 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
     assert_eq!(h_json["mode"], "simulator_only");
     assert_eq!(h_json["transport"], "dry_run");
 
-    // POST /webhook MUST STILL fail closed (403) in simulator_only mode when APP_SECRET is unset!
+    // Signed POST /webhook in DryRun mode MUST reject with 503 BEFORE enqueuing into SQLite!
+    let signed_payload = r#"{"entry":[{"changes":[{"value":{"metadata":{"phone_number_id":"stale-phone-id"},"messages":[{"id":"wamid.dryrun.1","from":"919999999999","type":"text","text":{"body":"hi"}}]}}]}]}"#;
+    let sig = sign_webhook_body("sim-only-secret", signed_payload.as_bytes());
     let wh = app
         .clone()
         .oneshot(
@@ -1108,12 +1131,14 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
                 .method("POST")
                 .uri("/webhook")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"entry":[]}"#))
+                .header("x-hub-signature-256", &sig)
+                .body(Body::from(signed_payload))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(wh.status(), StatusCode::FORBIDDEN);
+    assert_eq!(wh.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(prod_storage_ref.count_pending_messages().await.unwrap(), 0);
 
     let sim1 = app
         .clone()
@@ -1133,6 +1158,14 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
     let s1_json: Value =
         serde_json::from_slice(&sim1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(s1_json["language"], "ta");
+    // Unauthenticated simulator session language MUST NOT write to the live production SQLite DB!
+    assert_eq!(
+        prod_storage_ref
+            .get_user_language("sim:test-sim")
+            .await
+            .unwrap(),
+        Lang::En
+    );
 
     let sim2 = app
         .clone()

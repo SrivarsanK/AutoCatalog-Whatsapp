@@ -51,8 +51,12 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
     };
 
     let storage = StateStore::open(&config.db_path)?;
+    // Isolate unauthenticated simulator session language rows in a bounded in-memory SQLite store
+    // so public simulator traffic can never consume live database storage.
+    let simulator_storage = StateStore::open_ephemeral_bounded(500)?;
     let admin = Arc::new(AdminNotifier::new(config.admin_phone.clone()));
     let sender_limiter = KeyedLimiter::per_minute(config.sender_rate_limit_per_min);
+    let simulator_sender_limiter = KeyedLimiter::per_minute(config.sender_rate_limit_per_min);
     let simulator_limiter = KeyedLimiter::per_minute(config.simulator_rate_limit_per_min);
     let simulator_global_limiter =
         KeyedLimiter::per_minute(config.simulator_rate_limit_per_min.saturating_mul(5));
@@ -64,32 +68,41 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
         None => ReplyMode::TextCard,
     };
 
-    let (transport, transport_kind): (Arc<dyn WhatsAppTransport>, TransportKind) = match (
-        &config.wa_token,
-        &config.phone_id,
-    ) {
-        (Some(token), Some(phone_id)) => (
-            Arc::new(MetaCloudTransport::new(
-                client,
-                &config.meta_api_base,
-                &config.meta_api_version,
-                phone_id,
-                token.clone(),
-            )),
-            TransportKind::MetaCloud,
-        ),
-        _ if config.allow_dry_run_transport => {
-            if config.run_mode == RunMode::Production {
-                tracing::warn!(
-                    "ALLOW_DRY_RUN_TRANSPORT=true without WA_TOKEN/PHONE_ID; outbound webhook replies will be discarded"
-                );
-            }
-            (Arc::new(DryRunTransport), TransportKind::DryRun)
+    // SIMULATOR_ONLY mode is strictly incapable of acquiring live MetaCloud transport authority,
+    // even if stale WA_TOKEN/PHONE_ID environment variables remain set.
+    let (transport, transport_kind): (Arc<dyn WhatsAppTransport>, TransportKind) = if config
+        .run_mode
+        == RunMode::SimulatorOnly
+    {
+        if config.has_live_transport_credentials() {
+            tracing::warn!(
+                "SIMULATOR_ONLY=true ignores WA_TOKEN/PHONE_ID and enforces DryRunTransport"
+            );
         }
-        _ => {
-            return Err(
-                    "Production mode requires WA_TOKEN and PHONE_ID (set SIMULATOR_ONLY=true or ALLOW_DRY_RUN_TRANSPORT=true for non-delivery runs)".into(),
+        (Arc::new(DryRunTransport), TransportKind::DryRun)
+    } else {
+        match (&config.wa_token, &config.phone_id) {
+            (Some(token), Some(phone_id)) => (
+                Arc::new(MetaCloudTransport::new(
+                    client,
+                    &config.meta_api_base,
+                    &config.meta_api_version,
+                    phone_id,
+                    token.clone(),
+                )),
+                TransportKind::MetaCloud,
+            ),
+            _ if config.allow_dry_run_transport => {
+                tracing::warn!(
+                    "ALLOW_DRY_RUN_TRANSPORT=true without WA_TOKEN/PHONE_ID; live POST /webhook intake will reject with 503"
                 );
+                (Arc::new(DryRunTransport), TransportKind::DryRun)
+            }
+            _ => {
+                return Err(
+                        "Production mode requires WA_TOKEN and PHONE_ID (set SIMULATOR_ONLY=true or ALLOW_DRY_RUN_TRANSPORT=true for non-delivery runs)".into(),
+                    );
+            }
         }
     };
 
@@ -98,6 +111,15 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
         storage.clone(),
         admin,
         sender_limiter,
+        default_reply_mode.clone(),
+        config.support_contact.clone(),
+    ));
+
+    let simulator_bot = Arc::new(BotEngine::new(
+        Arc::clone(&catalog),
+        simulator_storage,
+        Arc::new(AdminNotifier::new(None)),
+        simulator_sender_limiter,
         default_reply_mode,
         config.support_contact.clone(),
     ));
@@ -112,6 +134,7 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
     Ok(AppState {
         config: Arc::new(config),
         bot,
+        simulator_bot,
         catalog,
         storage,
         transport_kind,
