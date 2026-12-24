@@ -683,6 +683,34 @@ async fn sqlite_migrates_legacy_schema_and_paces_recovered_messages() {
         Lang::Ta
     );
     assert_eq!(transport.take_replies().len(), 2);
+
+    // Also verify refusing startup when legacy pending rows exist without an owning phone_id.
+    {
+        let tmp_unowned = tempfile::NamedTempFile::new().expect("temp unowned db");
+        let unowned_path = tmp_unowned.path().to_string_lossy().to_string();
+        let conn = rusqlite::Connection::open(&unowned_path).expect("open unowned legacy db");
+        conn.execute_batch(
+            "CREATE TABLE processed_messages (
+                 message_id TEXT PRIMARY KEY,
+                 sender TEXT NOT NULL DEFAULT '',
+                 body TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'pending',
+                 received_at INTEGER NOT NULL
+             );
+             INSERT INTO processed_messages (message_id, sender, body, status, received_at)
+             VALUES ('wamid.unowned.1', '919333333333', 'hi', 'pending', 1700000000);",
+        )
+        .expect("seed unowned pending row");
+        drop(conn);
+
+        let err = StateStore::open(&unowned_path)
+            .err()
+            .expect("must refuse startup when legacy pending rows lack phone_id");
+        assert!(matches!(
+            err,
+            autocatalog_whatsapp::storage::StorageError::UnownedPendingMigration(1)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -795,13 +823,14 @@ async fn webhook_routes_enforce_security_ordered_batch_and_idempotent_dedup() {
     assert_eq!(&body_bytes[..], b"challenge_xyz");
 
     // 3. Same sender sends `tamil` then `hi` in ONE batch -> strict FIFO order must reply in Tamil!
-    // Plus a second distinct sender in entry[1] -> all 3 messages processed!
+    // Plus a second distinct sender in entry[1], AND a foreign business phone_number_id in entry[2] that MUST be ignored!
     let batched_payload = json!({
         "entry": [
             {
                 "changes": [
                     {
                         "value": {
+                            "metadata": { "phone_number_id": "test-phone-id" },
                             "messages": [
                                 { "id": "wamid.1", "from": "911111111111", "type": "text", "text": { "body": "tamil" } },
                                 { "id": "wamid.2", "from": "911111111111", "type": "text", "text": { "body": "hi" } }
@@ -814,8 +843,21 @@ async fn webhook_routes_enforce_security_ordered_batch_and_idempotent_dedup() {
                 "changes": [
                     {
                         "value": {
+                            "metadata": { "phone_number_id": "test-phone-id" },
                             "messages": [
                                 { "id": "wamid.3", "from": "913333333333", "type": "text", "text": { "body": "SKU-105" } }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "metadata": { "phone_number_id": "foreign-business-999" },
+                            "messages": [
+                                { "id": "wamid.foreign", "from": "914444444444", "type": "text", "text": { "body": "hi" } }
                             ]
                         }
                     }

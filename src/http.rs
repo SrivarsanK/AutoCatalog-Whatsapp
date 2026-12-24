@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -61,6 +61,7 @@ pub struct WebhookDispatcher {
     transport: Arc<dyn WhatsAppTransport>,
     semaphore: Arc<Semaphore>,
     sender_queues: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedMessage>>>>,
+    halted_senders: Arc<StdMutex<HashSet<String>>>,
     in_flight: Arc<AtomicUsize>,
     drained: Arc<Notify>,
 }
@@ -78,6 +79,7 @@ impl WebhookDispatcher {
             transport,
             semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
             sender_queues: Arc::new(StdMutex::new(HashMap::new())),
+            halted_senders: Arc::new(StdMutex::new(HashSet::new())),
             in_flight: Arc::new(AtomicUsize::new(0)),
             drained: Arc::new(Notify::new()),
         }
@@ -103,12 +105,27 @@ impl WebhookDispatcher {
             context,
         };
 
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
-
         let mut queues = self
             .sender_queues
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // If an earlier completion write failed for this sender, defer later messages in SQLite
+        // until restart recovery so newer commands can never overtake the pending row.
+        {
+            let halted = self
+                .halted_senders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if halted.contains(&sender) {
+                tracing::warn!(
+                    "Deferring message for halted sender in SQLite pending inbox until restart recovery"
+                );
+                return;
+            }
+        }
+
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
 
         if let Some(tx) = queues.get(&sender)
             && tx.send(item.clone()).is_ok()
@@ -147,6 +164,12 @@ impl WebhookDispatcher {
                     break;
                 };
 
+                // Acquire per-sender recovered quota BEFORE taking a shared concurrency permit
+                // so a paced sender never stalls live traffic for other senders.
+                if msg.context == DispatchContext::Recovered {
+                    dispatcher.bot.wait_for_recovered_sender(&msg.sender).await;
+                }
+
                 let mut completion_failed = false;
                 if let Ok(_permit) = Arc::clone(&dispatcher.semaphore).acquire_owned().await {
                     let _ = dispatcher
@@ -168,14 +191,19 @@ impl WebhookDispatcher {
                 }
 
                 if completion_failed {
-                    // Halt this sender's queue so later commands cannot overtake an uncompleted row;
-                    // decrement in_flight for the current message + any queued items left pending in SQLite.
+                    // Mark sender halted and remove its queue under lock so later live messages
+                    // stay deferred in SQLite behind this pending row until restart recovery.
                     let mut dropped = 1usize;
                     {
                         let mut queues = dispatcher
                             .sender_queues
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut halted = dispatcher
+                            .halted_senders
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        halted.insert(sender.clone());
                         queues.remove(&sender);
                         while rx.try_recv().is_ok() {
                             dropped += 1;
@@ -459,8 +487,14 @@ pub struct WebhookChange {
 
 #[derive(Debug, Deserialize)]
 pub struct WebhookValue {
+    pub metadata: Option<WebhookMetadata>,
     #[serde(default)]
     pub messages: Vec<IncomingMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebhookMetadata {
+    pub phone_number_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -480,6 +514,7 @@ pub struct IncomingText {
 #[derive(Debug, Clone)]
 pub struct ExtractedMessage {
     pub id: Option<String>,
+    pub destination_phone_id: Option<String>,
     pub from: String,
     pub text: String,
 }
@@ -492,6 +527,13 @@ pub fn extract_messages(payload: &WebhookPayload) -> Vec<ExtractedMessage> {
             let Some(ref value) = change.value else {
                 continue;
             };
+            let dest_phone_id = value
+                .metadata
+                .as_ref()
+                .and_then(|m| m.phone_number_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             for msg in &value.messages {
                 let Some(ref from) = msg.from else {
                     continue;
@@ -509,6 +551,7 @@ pub fn extract_messages(payload: &WebhookPayload) -> Vec<ExtractedMessage> {
                 };
                 out.push(ExtractedMessage {
                     id: msg.id.clone().filter(|id| !id.trim().is_empty()),
+                    destination_phone_id: dest_phone_id.clone(),
                     from: from.clone(),
                     text,
                 });
@@ -545,9 +588,33 @@ async fn receive_webhook_handler(
         }
     };
 
-    let owner_phone_id = state.config.phone_id.as_deref().unwrap_or("");
+    let configured_phone_id = state.config.phone_id.as_deref();
     let messages = extract_messages(&payload);
     for msg in messages {
+        // Enforce destination ownership: when PHONE_ID is configured, only accept events whose
+        // Meta `metadata.phone_number_id` explicitly matches this server's configured business number.
+        let owner_phone_id = match configured_phone_id {
+            Some(expected) => match msg.destination_phone_id.as_deref() {
+                Some(actual) if actual == expected => expected,
+                Some(actual) => {
+                    tracing::warn!(
+                        expected_phone_id = expected,
+                        actual_phone_id = actual,
+                        "Ignoring webhook event addressed to a different WhatsApp business phone_number_id"
+                    );
+                    continue;
+                }
+                None => {
+                    tracing::warn!(
+                        expected_phone_id = expected,
+                        "Ignoring webhook event missing metadata.phone_number_id"
+                    );
+                    continue;
+                }
+            },
+            None => msg.destination_phone_id.as_deref().unwrap_or(""),
+        };
+
         if let Some(ref msg_id) = msg.id {
             match state
                 .storage

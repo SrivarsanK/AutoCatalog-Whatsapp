@@ -68,6 +68,11 @@ impl BotEngine {
         &self.default_reply_mode
     }
 
+    /// Wait for per-sender quota prior to acquiring a shared worker concurrency permit.
+    pub async fn wait_for_recovered_sender(&self, sender: &str) {
+        self.sender_limiter.wait_until_ready(sender).await;
+    }
+
     pub async fn handle_message(
         &self,
         sender: &str,
@@ -98,10 +103,9 @@ impl BotEngine {
     ) -> BotOutcome {
         let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode.clone());
 
-        if context == DispatchContext::Recovered {
-            // Pace recovered messages cleanly against the per-sender quota instead of dropping them.
-            self.sender_limiter.wait_until_ready(sender).await;
-        } else if !self.sender_limiter.check(sender) {
+        // Recovered messages already awaited per-sender quota before acquiring a shared permit,
+        // so only Live/Simulated paths check quota here (avoiding double consumption).
+        if context != DispatchContext::Recovered && !self.sender_limiter.check(sender) {
             tracing::warn!("Per-sender rate limit exceeded; dropping message to avoid reply loop");
             let lang = self
                 .storage

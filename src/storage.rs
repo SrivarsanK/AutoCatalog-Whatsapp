@@ -26,6 +26,10 @@ pub enum StorageError {
     Worker(String),
     #[error("failed to create database directory: {0}")]
     Io(#[from] std::io::Error),
+    #[error(
+        "found {0} legacy pending webhook message(s) without an owning phone_id; drain them on the previous version or explicitly assign their verified phone_id (`UPDATE processed_messages SET phone_id = '<PHONE_ID>' WHERE status = 'pending' AND phone_id = ''`) before starting"
+    )]
+    UnownedPendingMigration(usize),
 }
 
 /// Persistent SQLite store for hashed per-user language preferences and
@@ -286,6 +290,19 @@ fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageErr
             "ALTER TABLE processed_messages ADD COLUMN completed_at INTEGER",
             [],
         )?;
+    }
+
+    // Refuse silent exclusion of legacy pending rows that lack an owning phone_id.
+    let unowned_pending: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM processed_messages
+         WHERE status = 'pending' AND phone_id = '' AND sender != ''",
+        [],
+        |row| row.get(0),
+    )?;
+    if unowned_pending > 0 {
+        return Err(StorageError::UnownedPendingMigration(
+            usize::try_from(unowned_pending).unwrap_or(usize::MAX),
+        ));
     }
     Ok(())
 }
