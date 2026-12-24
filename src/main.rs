@@ -1,0 +1,125 @@
+#![forbid(unsafe_code)]
+
+use std::net::SocketAddr;
+
+use autocatalog_whatsapp::build_app_state;
+use autocatalog_whatsapp::config::Config;
+use autocatalog_whatsapp::http::build_router;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    let _ = dotenvy::dotenv();
+    init_tracing();
+
+    let config = match Config::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!(error = %err, "Startup configuration validation failed");
+            std::process::exit(1);
+        }
+    };
+
+    let bind_addr = format!("{}:{}", config.host, config.port);
+    let addr: SocketAddr = match bind_addr.parse() {
+        Ok(a) => a,
+        Err(err) => {
+            tracing::error!(bind_addr = %bind_addr, error = %err, "Invalid HOST:PORT bind address");
+            std::process::exit(1);
+        }
+    };
+
+    let mode_str = config.run_mode.as_str();
+    let catalog_mode = if config.has_native_catalog() {
+        "native_meta"
+    } else {
+        "text_card_fallback"
+    };
+
+    let state = match build_app_state(config) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to initialize AutoCatalog application state");
+            std::process::exit(1);
+        }
+    };
+
+    // Warm the catalog cache in the background without blocking startup.
+    let warm_catalog = state.catalog.clone();
+    tokio::spawn(async move {
+        if let Err(err) = warm_catalog.fetch_catalog().await {
+            tracing::warn!(error = %err, "Initial background catalog warm-up failed");
+        }
+    });
+
+    let app = build_router(state);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::error!(addr = %addr, error = %err, "Failed to bind TCP listener");
+            std::process::exit(1);
+        }
+    };
+
+    tracing::info!(
+        addr = %addr,
+        mode = mode_str,
+        catalog_mode = catalog_mode,
+        "AutoCatalog WhatsApp server listening"
+    );
+
+    if let Err(err) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
+        tracing::error!(error = %err, "HTTP server terminated with error");
+        std::process::exit(1);
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        let level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_owned());
+        EnvFilter::new(format!("autocatalog_whatsapp={level},tower_http={level}"))
+    });
+
+    let json_logs = matches!(
+        std::env::var("LOG_FORMAT")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "json"
+    );
+
+    if json_logs {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("Received Ctrl+C; shutting down gracefully"),
+        _ = terminate => tracing::info!("Received SIGTERM; shutting down gracefully"),
+    }
+}

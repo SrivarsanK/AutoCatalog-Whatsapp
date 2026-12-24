@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: autocatalog-whatsapp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: SIMULATOR_ONLY
+        value: "true"
+      - key: SIMULATOR_ENABLED
+        value: "true"
+      - key: META_API_VERSION
+        value: "v22.0"
+      - key: SHOP_NAME
+        value: "AutoCatalog Demo Store"
+      - key: DB_PATH
+        value: "/tmp/autocatalog.db"
+      - key: LOG_FORMAT
+        value: "json"
+      # To connect a live Meta WhatsApp Business Account, set SIMULATOR_ONLY=false
+      # and configure APP_SECRET, VERIFY_TOKEN, WA_TOKEN, PHONE_ID, and SHEET_CSV_URL.

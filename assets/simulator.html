@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AutoCatalog WhatsApp Simulator</title>
+  <link rel="stylesheet" href="/assets/simulator.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">AC</span>
+        <div>
+          <h1 id="shopTitle">AutoCatalog WhatsApp</h1>
+          <p class="subtitle">Google Sheets to Multilingual WhatsApp Catalog Bot (EN / हिंदी / தமிழ்)</p>
+        </div>
+      </div>
+      <div class="status-group">
+        <span id="healthBadge" class="badge badge-neutral">Connecting...</span>
+        <span class="badge badge-rust">Single-Binary Rust</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="panel controls-panel" aria-label="Catalog and simulator controls">
+        <div class="control-block">
+          <div class="block-label">Customer Language (persisted in SQLite)</div>
+          <div class="pill-row" role="group" aria-label="Language switcher">
+            <button type="button" class="pill active" data-lang-cmd="english" data-lang="en">English</button>
+            <button type="button" class="pill" data-lang-cmd="hindi" data-lang="hi">हिंदी (Hindi)</button>
+            <button type="button" class="pill" data-lang-cmd="tamil" data-lang="ta">தமிழ் (Tamil)</button>
+          </div>
+        </div>
+
+        <div class="control-block">
+          <div class="block-label">WhatsApp Reply Mode</div>
+          <div class="pill-row" role="group" aria-label="Reply mode">
+            <button type="button" class="pill active" data-mode="text_card">Zero-Setup Card Mode</button>
+            <button type="button" class="pill" data-mode="native_meta">Native Meta Catalog</button>
+          </div>
+          <p class="hint">
+            Zero-Setup Card Mode works without Meta Commerce Manager using price, stock &amp; UPI columns straight from Google Sheets.
+          </p>
+        </div>
+
+        <div class="control-block">
+          <div class="block-label">Quick Test Queries</div>
+          <div class="chip-grid" id="quickChips">
+            <button type="button" class="chip" data-query="hi">hi (Greeting)</button>
+            <button type="button" class="chip" data-query="all">all (Full catalog)</button>
+            <button type="button" class="chip" data-query="kurti under 500">kurti under 500</button>
+            <button type="button" class="chip" data-query="shrt">shrt (Typo match)</button>
+            <button type="button" class="chip" data-query="basmati">basmati (Single hit)</button>
+            <button type="button" class="chip" data-query="SKU-105">SKU-105 (Exact SKU)</button>
+            <button type="button" class="chip" data-query="xyz">xyz (No match)</button>
+          </div>
+        </div>
+
+        <div class="control-block catalog-block">
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab active" data-tab="browse" role="tab" aria-selected="true">Live Catalog</button>
+            <button type="button" class="tab" data-tab="csv" role="tab" aria-selected="false">Paste Custom CSV</button>
+          </div>
+
+          <div id="tabBrowse" class="tab-pane active">
+            <div class="catalog-meta" id="catalogMeta">Loading catalog...</div>
+            <div class="catalog-list" id="catalogList"></div>
+          </div>
+
+          <div id="tabCsv" class="tab-pane">
+            <label for="customCsvInput" class="hint">
+              Paste your Google Sheet CSV (headers: sku,name,category,description,keywords,price,currency,stock,upi_link). Leave empty to use the server catalog.
+            </label>
+            <textarea id="customCsvInput" rows="8" spellcheck="false" placeholder="sku,name,category,description,keywords,price,currency,stock&#10;TEA-1,Assam Masala Chai 250g,Groceries,Strong CTC tea blend,tea chai assam,240,INR,20"></textarea>
+            <div class="csv-actions">
+              <button type="button" class="btn-secondary" id="clearCsvBtn">Reset to Default Sheet</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel chat-panel" aria-label="WhatsApp conversation preview">
+        <div class="wa-header">
+          <div class="wa-avatar" aria-hidden="true">S</div>
+          <div class="wa-contact">
+            <strong id="waShopName">AutoCatalog Store</strong>
+            <span id="waStatusLine">WhatsApp Cloud API v22.0 Simulator • EN</span>
+          </div>
+          <button type="button" class="btn-ghost" id="resetChatBtn">Reset Chat</button>
+        </div>
+
+        <div class="wa-thread" id="chatThread" aria-live="polite"></div>
+
+        <form class="wa-composer" id="chatForm">
+          <input
+            type="text"
+            id="messageInput"
+            autocomplete="off"
+            maxlength="120"
+            placeholder="Type a message (e.g. kurti under 500, all, hindi, தமிழ்)..."
+            aria-label="WhatsApp message"
+          />
+          <button type="submit" class="btn-send" id="sendBtn">Send</button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/simulator.js" defer></script>
+</body>
+</html>

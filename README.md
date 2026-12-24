@@ -1,60 +1,146 @@
-# AutoCatalog WhatsApp Bot
+# AutoCatalog-Whatsapp
 
-A WhatsApp auto-reply bot that connects a Google Sheets product catalog to WhatsApp's native product messaging (single product cards, product lists).
+**Self-hostable, zero-markup Google Sheets to WhatsApp Catalog Bot in a single lean Rust binary.**
 
-## How it Works
-1. Small businesses add products (SKU, Name, Category, Description, Keywords) to a Google Sheet.
-2. The bot fetches the catalog as a CSV and searches it based on user keywords.
-3. Customers get native WhatsApp product cards or lists instantly.
-4. Supports English, Hindi, and Tamil.
+Connect a published Google Sheet to Meta's WhatsApp Cloud API (`v22.0`) with instant English, Hindi (`हिंदी`), and Tamil (`தமிழ்`) replies, persistent SQLite state, fail-closed webhook security, and a built-in Interactive Web Simulator you can try in seconds without Meta credentials.
 
-## Setup Instructions
+---
 
-### 1. Google Sheets Setup
-1. Create a Google Sheet with headers: `sku`, `name`, `category`, `description`, `keywords`.
-2. Populate it with your products.
-3. Go to **File > Share > Publish to web**.
-4. Select the sheet and set format to **CSV**.
-5. Copy the generated URL.
+## Why AutoCatalog?
 
-### 2. Meta WhatsApp Cloud API Setup
-1. Create an app on the [Meta App Dashboard](https://developers.facebook.com/).
-2. Setup WhatsApp Product and get:
-   - `PHONE_ID`
-   - `WA_TOKEN` (Permanent Token recommended)
-   - `CATALOG_ID` (from Commerce Manager)
-3. Configure Webhooks to point to your deployed URL `/webhook`.
+- **0% BSP Markup:** Connects directly to Meta's WhatsApp Cloud API instead of paying ₹1,500-₹6,500/mo plus message markups to third-party BSPs. Meta's first 1,000 customer-initiated service conversations per month are free.
+- **Dual Catalog Reply Mode (No Commerce Manager Required):**
+  - **Zero-Setup Card Mode (default when `CATALOG_ID` is blank):** Replies with crisp formatted product cards (name, price, SKU, stock, description, optional image & UPI link) straight from Google Sheets. Go live in 5 minutes without touching Meta Commerce Manager.
+  - **Native Meta Catalog Mode (when `CATALOG_ID` is set):** Sends native WhatsApp interactive `product` and `product_list` cards linked to your Commerce Manager catalog.
+- **Built-In Interactive Simulator (`GET /`):** Try English, Hindi, Tamil, price filters (`kurti under 500`), typo-tolerant search (`shrt`), custom CSV pasting, and inspect exact Meta Cloud API `v22.0` JSON payloads right in the browser.
+- **Hardened Single-Binary Rust (`#![forbid(unsafe_code)]`):**
+  - Lean ~5 MB binary, <50ms cold start, ~10 MB RAM on free-tier hosting (Render Free, Fly.io, `$3` VPS).
+  - Constant-time HMAC-SHA256 (`X-Hub-Signature-256`) and constant-time `VERIFY_TOKEN` verification; fails closed on startup if secrets are missing in production mode.
+  - Iterates every `entry[].changes[].value.messages[]` batch with SQLite `message.id` idempotency deduplication and immediate HTTP `200` webhook ACK.
+  - Keyed per-sender (`message.from`) rate limiting instead of global IP throttling that breaks Meta's shared webhook egress IPs.
+  - Single-flight Google Sheets CSV cache with automatic stale-cache fallback on outages and rate-limited WhatsApp admin alerts.
+  - Persistent SQLite per-user EN/HI/TA language preferences stored with SHA-256 hashed sender keys (no raw phone numbers written to disk).
 
-### 3. Environment Variables
-Create a `.env` file (or set in Render):
-```env
-PORT=3000
-WA_TOKEN=your_meta_access_token
-PHONE_ID=your_phone_number_id
-VERIFY_TOKEN=your_custom_webhook_verify_token
-SHOP_NAME="My Shop"
-SUPPORT_CONTACT="support@myshop.com"
-ADMIN_PHONE="your_whatsapp_number"
-SHEET_CSV_URL="your_published_csv_url"
-CATALOG_ID="your_catalog_id"
-```
+---
 
-### 4. Local Development
+## Quick Start (Try the Interactive Simulator Locally in 10 Seconds)
+
+No Meta developer account or Google Sheet required to test locally:
+
 ```bash
-npm install
-npm test      # runs end-to-end verification
-npm start     # starts the webhook server
+# Run from source with the bundled 12-item Indian SMB sample catalog
+SIMULATOR_ONLY=true cargo run --release
 ```
 
-### 5. Deployment (Render)
-1. Push to GitHub.
-2. Create a new **Web Service** on Render.
-3. Set the environment variables.
-4. Render will automatically bind to `$PORT`.
-5. Uptime check available at `/health`.
+Open `http://localhost:3000` to test EN/HI/TA replies, price filters (`kurti under 500`), typo matching (`shrt`), exact SKU search (`SKU-105`), and custom pasted CSVs.
 
-## Admin Notifications
-The bot will notify the `ADMIN_PHONE` via WhatsApp if:
-- Google Sheets fails to fetch.
-- WhatsApp API errors occur.
-Notifications are rate-limited to 1 per minute per error type.
+Or run via Docker:
+
+```bash
+docker build -t autocatalog-whatsapp .
+docker run --rm -p 3000:3000 -e SIMULATOR_ONLY=true autocatalog-whatsapp
+```
+
+---
+
+## Google Sheets Schema
+
+Create a Google Sheet and publish it via **File > Share > Publish to web > Comma-separated values (.csv)**.
+
+### Required Columns (Original Parity)
+
+| Column | Description |
+|---|---|
+| `sku` | Unique product SKU (matches Meta `product_retailer_id` if using Commerce Manager) |
+| `name` | Product title |
+| `category` | Category label (e.g. `Apparel`, `Groceries`, `Footwear`) |
+| `description` | Short product details |
+| `keywords` | Extra search terms (English, Hinglish, Tanglish, synonyms) |
+
+### Optional Columns (Zero-Setup Card Mode)
+
+| Column | Description |
+|---|---|
+| `price` | Numeric price (e.g. `449` or `₹449`), enables queries like `kurti under 500` |
+| `currency` | Currency code (defaults to `INR` -> `₹`) |
+| `stock` | Quantity available (`0` displays localized Out of Stock) |
+| `image_url` | Optional `https://` product image URL for single-product WhatsApp image cards |
+| `upi_link` | Optional `upi://` or `https://` payment link displayed on single-product cards |
+
+See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete ready-to-import example.
+
+---
+
+## Meta WhatsApp Cloud API Production Setup
+
+1. Create an app in the [Meta App Dashboard](https://developers.facebook.com/) and enable the **WhatsApp** product.
+2. Collect your credentials:
+   - `APP_SECRET` (App Settings > Basic > App Secret)
+   - `WA_TOKEN` (Permanent System User token)
+   - `PHONE_ID` (WhatsApp Phone Number ID)
+   - `CATALOG_ID` (Optional; leave blank to use Zero-Setup Card Mode)
+3. Copy `.env.example` to `.env`, set `SIMULATOR_ONLY=false`, and fill in your values.
+4. Point Meta Webhooks to `https://<your-domain>/webhook` with your `VERIFY_TOKEN` and subscribe to `messages`.
+
+> Note: A phone number attached to WhatsApp Cloud API should be a dedicated business number unless Meta Coexistence is enabled for your account.
+
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `SIMULATOR_ONLY` | No | `false` | Set `true` to run the interactive demo without Meta credentials (webhook endpoints still fail closed unless secrets are set) |
+| `APP_SECRET` | Prod | - | Meta App Secret for constant-time `X-Hub-Signature-256` verification |
+| `VERIFY_TOKEN` | Prod | - | Webhook handshake token for `GET /webhook` |
+| `WA_TOKEN` | Prod | - | Meta Graph API bearer token |
+| `PHONE_ID` | Prod | - | WhatsApp Business Phone Number ID |
+| `CATALOG_ID` | No | - | Optional Commerce Manager catalog ID; omit for Zero-Setup Card Mode |
+| `META_API_VERSION` | No | `v22.0` | Meta Graph API version |
+| `SHEET_CSV_URL` | No | Bundled sample | Published Google Sheet CSV URL |
+| `CATALOG_CACHE_TTL_SECS` | No | `300` | Catalog cache TTL in seconds |
+| `SHOP_NAME` | No | `AutoCatalog Store` | Store title shown in the simulator |
+| `SUPPORT_CONTACT` | No | - | Optional support phone/email shown in localized fallback error messages |
+| `ADMIN_PHONE` | No | - | WhatsApp number for rate-limited (1/min/type) system error alerts |
+| `DB_PATH` | No | `autocatalog.db` | SQLite path for hashed language preferences and `message.id` deduplication |
+| `SENDER_RATE_LIMIT_PER_MIN` | No | `20` | Per-sender WhatsApp message cap per minute |
+| `SIMULATOR_ENABLED` | No | `true` | Set `false` to disable `/` and `/api/simulate` for webhook-only deployments |
+| `HOST` / `PORT` | No | `0.0.0.0` / `3000` | HTTP listen address |
+
+---
+
+## Endpoints
+
+- `GET /` - Embedded Interactive Web Simulator (EN/HI/TA, dual mode, custom CSV)
+- `POST /api/simulate` - Runs simulated customer messages through the production `BotEngine`
+- `GET /api/catalog` - Preview of currently loaded catalog items for the simulator
+- `GET /health` - Readiness check exposing uptime, run mode, and catalog cache age (zero secrets)
+- `GET /webhook` - Fail-closed Meta webhook verification handshake (`text/plain`)
+- `POST /webhook` - Fail-closed HMAC-SHA256 verified Meta webhook receiver with immediate `200 OK` ACK
+
+---
+
+## Deployment
+
+### Render (Blueprint)
+
+This repository includes [`render.yaml`](render.yaml) configured for Docker deployment with `/health` checks. Connect the repository on Render, keep `SIMULATOR_ONLY=true` for an instant public demo, or switch `SIMULATOR_ONLY=false` and add your Meta secrets for live WhatsApp traffic.
+
+### GitHub Container Registry (GHCR)
+
+Pushes to `main` and version tags (`v*`) automatically publish container images to `ghcr.io/srivarsank/autocatalog-whatsapp` via [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml).
+
+---
+
+## Verification & Quality Gates
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked --bin autocatalog
+```
+
+## License
+
+MIT
