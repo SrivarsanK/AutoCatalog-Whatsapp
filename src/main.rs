@@ -47,11 +47,11 @@ async fn main() {
         }
     };
 
-    let transport_str = state.transport_kind.as_str();
+    let transport_kind = state.transport_kind;
+    let transport_str = transport_kind.as_str();
+    let owner_phone_id = state.config.phone_id.clone().unwrap_or_default();
     let dispatcher = state.dispatcher.clone();
-
-    // Resume any previously acknowledged but unfinished webhook messages persisted in SQLite.
-    let _ = dispatcher.resume_pending().await;
+    let storage = state.storage.clone();
 
     // Warm the catalog cache in the background without blocking startup.
     let warm_catalog = state.catalog.clone();
@@ -69,6 +69,25 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    // Start pending-message recovery only AFTER binding succeeds and ONLY on live MetaCloud transport
+    // so dry-run/simulator runs never consume or clear pending live messages without delivery.
+    if transport_kind == autocatalog_whatsapp::whatsapp::TransportKind::MetaCloud {
+        if let Err(err) = dispatcher.resume_pending(&owner_phone_id).await {
+            tracing::error!(
+                error = %err,
+                "Failed to recover pending webhook messages from SQLite; refusing to start"
+            );
+            std::process::exit(1);
+        }
+    } else if let Ok(pending) = storage.count_pending_messages().await
+        && pending > 0
+    {
+        tracing::warn!(
+            pending_count = pending,
+            "Skipping startup replay of pending SQLite webhook messages in dry-run transport mode"
+        );
+    }
 
     tracing::info!(
         addr = %addr,

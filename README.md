@@ -19,7 +19,7 @@ Connect a published Google Sheet to Meta's WhatsApp Cloud API (`v22.0`) with ins
   - Iterates every `entry[].changes[].value.messages[]` batch with SQLite `message.id` idempotency deduplication and immediate HTTP `200` webhook ACK.
   - Keyed per-sender (`message.from`) rate limiting instead of global IP throttling that breaks Meta's shared webhook egress IPs.
   - Single-flight Google Sheets CSV cache with automatic stale-cache fallback on outages and rate-limited WhatsApp admin alerts.
-  - Persistent SQLite per-user EN/HI/TA language preferences stored with SHA-256 hashed sender keys (no raw phone numbers written to disk).
+  - Persistent SQLite storage (`PRAGMA secure_delete = ON`): per-user EN/HI/TA language preferences are stored under SHA-256 hashed sender keys (`user_languages`), while in-flight pending webhook records (`processed_messages`) temporarily hold sender number and message text for crash recovery and clear both payload fields upon completion.
 
 ---
 
@@ -133,6 +133,7 @@ For **live production WhatsApp traffic** on Render:
 2. Attach a **Render Persistent Disk** (for example mounted at `/var/data`) and set `DB_PATH=/var/data/autocatalog.db` so SQLite retains customer language preferences and `message.id` deduplication history across restarts.
 3. Set `SIMULATOR_ONLY=false` and configure `APP_SECRET`, `VERIFY_TOKEN`, `WA_TOKEN`, `PHONE_ID`, and `SHEET_CSV_URL` (plus optional `CATALOG_ID` and `ADMIN_PHONE`).
 4. Verify `GET /health` reports `"status": "ok"` and `"transport": "meta_cloud"` before pointing Meta Webhooks to `/webhook`.
+5. Before rolling back to an earlier release without SQLite inbox recovery, stop webhook traffic and wait for graceful shutdown to drain all `status = 'pending'` rows cleanly.
 
 ### GitHub Container Registry (GHCR)
 

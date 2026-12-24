@@ -62,6 +62,7 @@ impl StateStore {
              );
              CREATE TABLE IF NOT EXISTS processed_messages (
                  message_id TEXT PRIMARY KEY,
+                 phone_id TEXT NOT NULL DEFAULT '',
                  sender TEXT NOT NULL DEFAULT '',
                  body TEXT NOT NULL DEFAULT '',
                  status TEXT NOT NULL DEFAULT 'completed',
@@ -69,12 +70,16 @@ impl StateStore {
                  completed_at INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_processed_messages_received_at
-                 ON processed_messages(received_at);
-             CREATE INDEX IF NOT EXISTS idx_processed_messages_status
-                 ON processed_messages(status);",
+                 ON processed_messages(received_at);",
         )?;
 
+        // Migrate legacy schemas BEFORE creating indexes that reference newly added columns.
         migrate_legacy_processed_messages(&conn)?;
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_processed_messages_status
+                 ON processed_messages(status, phone_id);",
+        )?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -127,17 +132,19 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
-    /// Atomically persist a new Meta webhook message as `pending` before returning HTTP 200.
-    /// Returns `Ok(true)` if newly enqueued and `Ok(false)` if this `message_id` was already seen.
+    /// Atomically persist a new Meta webhook message as `pending` scoped to `phone_id`
+    /// before returning HTTP 200. Returns `Ok(true)` if newly enqueued and `Ok(false)` on duplicate.
     pub async fn enqueue_webhook_message(
         &self,
         message_id: &str,
+        phone_id: &str,
         sender: &str,
         body: &str,
         ttl_secs: i64,
     ) -> Result<bool, StorageError> {
         let conn = Arc::clone(&self.conn);
         let msg_id = message_id.to_owned();
+        let phone_id_owned = phone_id.to_owned();
         let sender_owned = sender.to_owned();
         let body_owned = body.to_owned();
         let now = unix_now_secs();
@@ -160,9 +167,9 @@ impl StateStore {
             }
 
             let inserted = guard.execute(
-                "INSERT OR IGNORE INTO processed_messages (message_id, sender, body, status, received_at)
-                 VALUES (?1, ?2, ?3, 'pending', ?4)",
-                params![msg_id, sender_owned, body_owned, now],
+                "INSERT OR IGNORE INTO processed_messages (message_id, phone_id, sender, body, status, received_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+                params![msg_id, phone_id_owned, sender_owned, body_owned, now],
             )?;
             Ok(inserted == 1)
         })
@@ -171,7 +178,7 @@ impl StateStore {
     }
 
     /// Mark an enqueued webhook message as `completed` and clear its payload fields
-    /// so customer message text and phone numbers are not retained after processing.
+    /// under `PRAGMA secure_delete = ON` so customer numbers and text are not retained after handling.
     pub async fn mark_message_completed(&self, message_id: &str) -> Result<(), StorageError> {
         let conn = Arc::clone(&self.conn);
         let msg_id = message_id.to_owned();
@@ -192,10 +199,14 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
-    /// Load all unfinished (`status = 'pending'`) webhook messages in insertion order
-    /// so a restart or crash recovers acknowledged work instead of losing it.
-    pub async fn load_pending_messages(&self) -> Result<Vec<PendingWebhookMessage>, StorageError> {
+    /// Load unfinished (`status = 'pending'`) webhook messages belonging strictly to `phone_id`
+    /// in insertion order so a restart recovers only this business number's accepted work.
+    pub async fn load_pending_messages(
+        &self,
+        phone_id: &str,
+    ) -> Result<Vec<PendingWebhookMessage>, StorageError> {
         let conn = Arc::clone(&self.conn);
+        let owner_phone_id = phone_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let guard = conn
                 .lock()
@@ -203,11 +214,11 @@ impl StateStore {
             let mut stmt = guard.prepare(
                 "SELECT message_id, sender, body
                  FROM processed_messages
-                 WHERE status = 'pending' AND sender != ''
+                 WHERE status = 'pending' AND phone_id = ?1 AND sender != ''
                  ORDER BY rowid ASC",
             )?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map(params![owner_phone_id], |row| {
                     Ok(PendingWebhookMessage {
                         message_id: row.get(0)?,
                         sender: row.get(1)?,
@@ -220,6 +231,24 @@ impl StateStore {
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
+
+    /// Count all pending rows across any phone_id (used to warn on dry-run startups).
+    pub async fn count_pending_messages(&self) -> Result<usize, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let count: i64 = guard.query_row(
+                "SELECT COUNT(*) FROM processed_messages WHERE status = 'pending' AND sender != ''",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
 }
 
 fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageError> {
@@ -228,6 +257,12 @@ fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageErr
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
 
+    if !cols.iter().any(|c| c == "phone_id") {
+        conn.execute(
+            "ALTER TABLE processed_messages ADD COLUMN phone_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
     if !cols.iter().any(|c| c == "sender") {
         conn.execute(
             "ALTER TABLE processed_messages ADD COLUMN sender TEXT NOT NULL DEFAULT ''",

@@ -528,13 +528,19 @@ async fn sqlite_persists_languages_without_plaintext_phone_and_recovers_pending_
 
         // Simulate a webhook message enqueued before an unexpected crash.
         let inserted = store
-            .enqueue_webhook_message("wamid.crash.1", "919700001111", "hi", 86_400)
+            .enqueue_webhook_message(
+                "wamid.crash.1",
+                "phone_owner_a",
+                "919700001111",
+                "hi",
+                86_400,
+            )
             .await
             .expect("enqueue pending");
         assert!(inserted);
     }
 
-    // Reopen fresh connection from disk -> resume pending work and drain cleanly!
+    // Reopen fresh connection from disk -> another phone_id MUST NOT claim phone_owner_a's pending work!
     let reopened = StateStore::open(&path).expect("reopen sqlite");
     assert_eq!(
         reopened.get_user_language("919876543210").await.unwrap(),
@@ -553,7 +559,13 @@ async fn sqlite_persists_languages_without_plaintext_phone_and_recovers_pending_
     let transport = Arc::new(MemoryTransport::new());
     let dispatcher = WebhookDispatcher::new(bot, reopened.clone(), transport.clone(), 8);
 
-    let resumed = dispatcher.resume_pending().await;
+    let wrong_owner = dispatcher.resume_pending("phone_owner_b").await.unwrap();
+    assert_eq!(
+        wrong_owner, 0,
+        "different PHONE_ID must never replay another business number's pending messages"
+    );
+
+    let resumed = dispatcher.resume_pending("phone_owner_a").await.unwrap();
     assert_eq!(resumed, 1, "pending message must be recovered on restart");
     assert!(dispatcher.drain(Duration::from_secs(3)).await);
 
@@ -565,9 +577,21 @@ async fn sqlite_persists_languages_without_plaintext_phone_and_recovers_pending_
     ));
 
     // Pending queue is now empty and duplicate redelivery is skipped.
-    assert!(reopened.load_pending_messages().await.unwrap().is_empty());
+    assert!(
+        reopened
+            .load_pending_messages("phone_owner_a")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let dup = reopened
-        .enqueue_webhook_message("wamid.crash.1", "919700001111", "hi", 86_400)
+        .enqueue_webhook_message(
+            "wamid.crash.1",
+            "phone_owner_a",
+            "919700001111",
+            "hi",
+            86_400,
+        )
         .await
         .unwrap();
     assert!(!dup);
@@ -579,6 +603,86 @@ async fn sqlite_persists_languages_without_plaintext_phone_and_recovers_pending_
         !raw_str.contains("919876543210"),
         "user_languages must store SHA-256 hashes, never plaintext phone numbers"
     );
+}
+
+#[tokio::test]
+async fn sqlite_migrates_legacy_schema_and_paces_recovered_messages() {
+    let tmp = tempfile::NamedTempFile::new().expect("temp db file");
+    let path = tmp.path().to_string_lossy().to_string();
+
+    // Seed an earlier 2-column processed_messages table WITHOUT status/phone_id/sender/body.
+    {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_secs() as i64;
+        let conn = rusqlite::Connection::open(&path).expect("open legacy sqlite");
+        conn.execute_batch(
+            "CREATE TABLE user_languages (
+                 sender_hash TEXT PRIMARY KEY,
+                 lang TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE processed_messages (
+                 message_id TEXT PRIMARY KEY,
+                 received_at INTEGER NOT NULL
+             );",
+        )
+        .expect("seed legacy schema");
+        conn.execute(
+            "INSERT INTO processed_messages (message_id, received_at) VALUES (?1, ?2)",
+            rusqlite::params!["wamid.legacy.1", now_secs],
+        )
+        .expect("seed recent legacy row");
+    }
+
+    // Opening StateStore on the legacy DB MUST migrate columns BEFORE creating idx_processed_messages_status!
+    let store = StateStore::open(&path).expect("migrate legacy sqlite cleanly");
+
+    // Existing legacy ID must still be deduplicated.
+    let dup = store
+        .enqueue_webhook_message("wamid.legacy.1", "phone_1", "919111111111", "hi", 86_400)
+        .await
+        .expect("check legacy dedup");
+    assert!(!dup);
+
+    // Enqueue 2 pending commands for one sender under a tight 1-token / 30ms rate limiter:
+    // recovery must PACE them instead of dropping the 2nd command!
+    assert!(
+        store
+            .enqueue_webhook_message("wamid.pace.1", "phone_1", "919222222222", "hindi", 86_400)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .enqueue_webhook_message("wamid.pace.2", "phone_1", "919222222222", "tamil", 86_400)
+            .await
+            .unwrap()
+    );
+
+    let catalog = Arc::new(CatalogStore::bundled(300));
+    let bot = Arc::new(BotEngine::new(
+        catalog,
+        store.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::with_interval(Duration::from_millis(30)),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let transport = Arc::new(MemoryTransport::new());
+    let dispatcher = WebhookDispatcher::new(bot, store.clone(), transport.clone(), 4);
+
+    let resumed = dispatcher.resume_pending("phone_1").await.unwrap();
+    assert_eq!(resumed, 2);
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+
+    // Both commands were applied in order -> final persisted language MUST be Tamil (not dropped!).
+    assert_eq!(
+        store.get_user_language("919222222222").await.unwrap(),
+        Lang::Ta
+    );
+    assert_eq!(transport.take_replies().len(), 2);
 }
 
 #[tokio::test]

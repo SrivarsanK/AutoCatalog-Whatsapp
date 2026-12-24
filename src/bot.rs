@@ -14,8 +14,10 @@ const GREETINGS: &[&str] = &["hi", "hello", "hey", "start", "menu", "catalog"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchContext {
-    /// Live WhatsApp webhook message: may trigger rate-limited admin alerts.
+    /// Live WhatsApp webhook message: drops on per-sender burst overflow, may trigger admin alerts.
     Live,
+    /// Startup-recovered pending message: paces per-sender rate limit instead of dropping work.
+    Recovered,
     /// Interactive web simulator message: isolated from live admin alert state & recipients.
     Simulated,
 }
@@ -96,7 +98,10 @@ impl BotEngine {
     ) -> BotOutcome {
         let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode.clone());
 
-        if !self.sender_limiter.check(sender) {
+        if context == DispatchContext::Recovered {
+            // Pace recovered messages cleanly against the per-sender quota instead of dropping them.
+            self.sender_limiter.wait_until_ready(sender).await;
+        } else if !self.sender_limiter.check(sender) {
             tracing::warn!("Per-sender rate limit exceeded; dropping message to avoid reply loop");
             let lang = self
                 .storage
@@ -248,7 +253,7 @@ impl BotEngine {
         detail: &str,
         transport: &dyn WhatsAppTransport,
     ) {
-        if context == DispatchContext::Live {
+        if matches!(context, DispatchContext::Live | DispatchContext::Recovered) {
             self.admin.notify(error_type, detail, transport).await;
         }
     }

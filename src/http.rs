@@ -38,15 +38,22 @@ const SIMULATOR_JS: &str = include_str!("../assets/simulator.js");
 
 const SIMULATOR_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' https: data:; base-uri 'none'; frame-ancestors 'none'";
 
+const COMPLETION_RETRY_BACKOFFS_MS: [u64; 3] = [50, 150, 300];
+
 #[derive(Debug, Clone)]
 struct QueuedMessage {
     message_id: Option<String>,
     sender: String,
     text: String,
+    context: DispatchContext,
 }
 
 /// Ordered per-sender webhook dispatcher with cross-sender bounded concurrency,
 /// durable SQLite `pending -> completed` recovery, and graceful shutdown draining.
+///
+/// Inbox contract: once a message finishes handling (including Meta Cloud transport retries
+/// and localized fallback attempts), it is marked `completed` and cleared so terminal
+/// recipient errors cannot trigger infinite restart loops.
 #[derive(Clone)]
 pub struct WebhookDispatcher {
     bot: Arc<BotEngine>,
@@ -76,13 +83,24 @@ impl WebhookDispatcher {
         }
     }
 
-    /// Dispatch a message in strict FIFO order for its sender while allowing distinct
+    /// Dispatch a live message in strict FIFO order for its sender while allowing distinct
     /// senders to process concurrently up to `max_concurrency`.
     pub fn dispatch(&self, message_id: Option<String>, sender: String, text: String) {
+        self.dispatch_with_context(message_id, sender, text, DispatchContext::Live);
+    }
+
+    fn dispatch_with_context(
+        &self,
+        message_id: Option<String>,
+        sender: String,
+        text: String,
+        context: DispatchContext,
+    ) {
         let item = QueuedMessage {
             message_id,
             sender: sender.clone(),
             text,
+            context,
         };
 
         self.in_flight.fetch_add(1, Ordering::SeqCst);
@@ -129,6 +147,7 @@ impl WebhookDispatcher {
                     break;
                 };
 
+                let mut completion_failed = false;
                 if let Ok(_permit) = Arc::clone(&dispatcher.semaphore).acquire_owned().await {
                     let _ = dispatcher
                         .bot
@@ -138,48 +157,90 @@ impl WebhookDispatcher {
                             dispatcher.transport.as_ref(),
                             None,
                             None,
-                            DispatchContext::Live,
+                            msg.context,
                         )
                         .await;
                     if let Some(ref msg_id) = msg.message_id
-                        && let Err(err) = dispatcher.storage.mark_message_completed(msg_id).await
+                        && !dispatcher.mark_completed_with_retries(msg_id).await
                     {
-                        tracing::error!(
-                            message_id = %msg_id,
-                            error = %err,
-                            "Failed to mark webhook message completed in SQLite"
-                        );
+                        completion_failed = true;
                     }
                 }
 
-                if dispatcher.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    dispatcher.drained.notify_waiters();
+                if completion_failed {
+                    // Halt this sender's queue so later commands cannot overtake an uncompleted row;
+                    // decrement in_flight for the current message + any queued items left pending in SQLite.
+                    let mut dropped = 1usize;
+                    {
+                        let mut queues = dispatcher
+                            .sender_queues
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        queues.remove(&sender);
+                        while rx.try_recv().is_ok() {
+                            dropped += 1;
+                        }
+                    }
+                    dispatcher.finish_in_flight(dropped);
+                    break;
                 }
+
+                dispatcher.finish_in_flight(1);
             }
         });
     }
 
-    /// Resume any unfinished (`status = 'pending'`) messages persisted in SQLite before a restart.
-    pub async fn resume_pending(&self) -> usize {
-        match self.storage.load_pending_messages().await {
-            Ok(pending) => {
-                let count = pending.len();
-                if count > 0 {
-                    tracing::info!(
-                        pending_count = count,
-                        "Resuming unfinished webhook messages from SQLite"
+    async fn mark_completed_with_retries(&self, message_id: &str) -> bool {
+        for (idx, delay_ms) in COMPLETION_RETRY_BACKOFFS_MS.iter().enumerate() {
+            match self.storage.mark_message_completed(message_id).await {
+                Ok(()) => return true,
+                Err(err) => {
+                    tracing::error!(
+                        message_id = %message_id,
+                        attempt = idx + 1,
+                        error = %err,
+                        "Failed to mark webhook message completed in SQLite"
                     );
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
                 }
-                for msg in pending {
-                    self.dispatch(Some(msg.message_id), msg.sender, msg.text);
-                }
-                count
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to load pending webhook messages on startup");
-                0
             }
         }
+        self.storage
+            .mark_message_completed(message_id)
+            .await
+            .is_ok()
+    }
+
+    fn finish_in_flight(&self, count: usize) {
+        let prev = self.in_flight.fetch_sub(count, Ordering::SeqCst);
+        if prev <= count {
+            self.drained.notify_waiters();
+        }
+    }
+
+    /// Resume unfinished (`status = 'pending'`) messages owned by `phone_id` in SQLite.
+    /// Returns an error if SQLite cannot be read so startup fails fast instead of losing state.
+    pub async fn resume_pending(
+        &self,
+        phone_id: &str,
+    ) -> Result<usize, crate::storage::StorageError> {
+        let pending = self.storage.load_pending_messages(phone_id).await?;
+        let count = pending.len();
+        if count > 0 {
+            tracing::info!(
+                pending_count = count,
+                "Resuming unfinished webhook messages from SQLite"
+            );
+        }
+        for msg in pending {
+            self.dispatch_with_context(
+                Some(msg.message_id),
+                msg.sender,
+                msg.text,
+                DispatchContext::Recovered,
+            );
+        }
+        Ok(count)
     }
 
     /// Wait until all tracked webhook workers complete, or until `timeout` elapses.
@@ -484,12 +545,19 @@ async fn receive_webhook_handler(
         }
     };
 
+    let owner_phone_id = state.config.phone_id.as_deref().unwrap_or("");
     let messages = extract_messages(&payload);
     for msg in messages {
         if let Some(ref msg_id) = msg.id {
             match state
                 .storage
-                .enqueue_webhook_message(msg_id, &msg.from, &msg.text, MESSAGE_DEDUP_TTL_SECS)
+                .enqueue_webhook_message(
+                    msg_id,
+                    owner_phone_id,
+                    &msg.from,
+                    &msg.text,
+                    MESSAGE_DEDUP_TTL_SECS,
+                )
                 .await
             {
                 Ok(true) => {}
