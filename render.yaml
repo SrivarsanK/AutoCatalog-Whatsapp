@@ -19,5 +19,8 @@ services:
         value: "/tmp/autocatalog.db"
       - key: LOG_FORMAT
         value: "json"
-      # To connect a live Meta WhatsApp Business Account, set SIMULATOR_ONLY=false
-      # and configure APP_SECRET, VERIFY_TOKEN, WA_TOKEN, PHONE_ID, and SHEET_CSV_URL.
+      # This free Blueprint is DEMO-ONLY (ephemeral /tmp storage resets on restart).
+      # For live Meta WhatsApp traffic, switch to a disk-capable plan, attach a Render
+      # Persistent Disk (e.g. /var/data), set DB_PATH=/var/data/autocatalog.db, set
+      # SIMULATOR_ONLY=false, and configure APP_SECRET, VERIFY_TOKEN, WA_TOKEN,
+      # PHONE_ID, and SHEET_CSV_URL.

@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use autocatalog_whatsapp::build_app_state;
 use autocatalog_whatsapp::config::Config;
 use autocatalog_whatsapp::http::build_router;
 use tracing_subscriber::EnvFilter;
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() {
@@ -44,6 +47,12 @@ async fn main() {
         }
     };
 
+    let transport_str = state.transport_kind.as_str();
+    let dispatcher = state.dispatcher.clone();
+
+    // Resume any previously acknowledged but unfinished webhook messages persisted in SQLite.
+    let _ = dispatcher.resume_pending().await;
+
     // Warm the catalog cache in the background without blocking startup.
     let warm_catalog = state.catalog.clone();
     tokio::spawn(async move {
@@ -64,14 +73,24 @@ async fn main() {
     tracing::info!(
         addr = %addr,
         mode = mode_str,
+        transport = transport_str,
         catalog_mode = catalog_mode,
         "AutoCatalog WhatsApp server listening"
     );
 
-    if let Err(err) = axum::serve(listener, app)
+    let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
+        .await;
+
+    // Drain in-flight webhook workers before exiting so acknowledged messages finish cleanly.
+    if !dispatcher.drain(SHUTDOWN_DRAIN_TIMEOUT).await {
+        tracing::warn!(
+            timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+            "Timed out waiting for webhook workers to drain; remaining pending messages will resume on restart"
+        );
+    }
+
+    if let Err(err) = serve_result {
         tracing::error!(error = %err, "HTTP server terminated with error");
         std::process::exit(1);
     }

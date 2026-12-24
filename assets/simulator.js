@@ -23,6 +23,28 @@
     resetChatBtn: document.getElementById("resetChatBtn"),
   };
 
+  function formatProductPrice(price, currency) {
+    if (price == null || !Number.isFinite(Number(price))) {
+      return "Catalog";
+    }
+    const num = Number(price);
+    const code = String(currency || "INR").trim().toUpperCase();
+    const symbolMap = {
+      "": "₹",
+      INR: "₹",
+      RS: "₹",
+      "RS.": "₹",
+      USD: "$",
+      EUR: "€",
+      GBP: "£",
+    };
+    const symbol = Object.prototype.hasOwnProperty.call(symbolMap, code)
+      ? symbolMap[code]
+      : `${code} `;
+    const formatted = Math.abs(num - Math.round(num)) < 1e-6 ? String(Math.round(num)) : num.toFixed(2);
+    return `${symbol}${formatted}`;
+  }
+
   function appendSystemNote(text) {
     const note = document.createElement("div");
     note.className = "bubble bubble-system";
@@ -76,7 +98,7 @@
       card.className = "meta-card";
       const title = document.createElement("div");
       title.className = "meta-card-title";
-      title.textContent = `Meta Interactive Product Card`;
+      title.textContent = "Meta Interactive Product Card";
       card.appendChild(title);
       const body = document.createElement("div");
       body.textContent = `${reply.body_text || ""} SKU: ${reply.sku || ""} (Catalog: ${reply.catalog_id || ""})`;
@@ -131,6 +153,7 @@
     const trimmed = String(text || "").trim();
     if (!trimmed) return;
 
+    const requestSessionId = state.sessionId;
     appendUserBubble(trimmed);
     els.sendBtn.disabled = true;
 
@@ -140,7 +163,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          session_id: state.sessionId,
+          session_id: requestSessionId,
           message: trimmed,
           reply_mode: state.replyMode,
           custom_csv: customCsv || null,
@@ -148,6 +171,10 @@
       });
 
       const data = await response.json();
+      if (state.sessionId !== requestSessionId) {
+        return;
+      }
+
       if (!response.ok) {
         appendSystemNote(`Error: ${data.error || response.statusText}`);
         return;
@@ -167,63 +194,100 @@
         appendBotReply(item);
       }
     } catch (err) {
+      if (state.sessionId !== requestSessionId) {
+        return;
+      }
       appendSystemNote(`Network error: ${err.message}`);
     } finally {
-      els.sendBtn.disabled = false;
-      els.messageInput.focus();
+      if (state.sessionId === requestSessionId) {
+        els.sendBtn.disabled = false;
+        els.messageInput.focus();
+      }
+    }
+  }
+
+  function renderCatalogError(message) {
+    els.catalogMeta.textContent = message;
+    els.catalogList.textContent = "";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn-secondary";
+    retryBtn.textContent = "Retry loading catalog";
+    retryBtn.addEventListener("click", () => {
+      els.catalogMeta.textContent = "Loading catalog...";
+      els.catalogList.textContent = "";
+      loadCatalog();
+    });
+    els.catalogList.appendChild(retryBtn);
+  }
+
+  async function loadCatalog() {
+    try {
+      const catalogRes = await fetch("/api/catalog");
+      if (!catalogRes.ok) {
+        let errText = `Catalog unavailable (HTTP ${catalogRes.status}).`;
+        try {
+          const payload = await catalogRes.json();
+          if (payload && payload.error) {
+            errText = payload.error;
+          }
+        } catch (_parseErr) {
+          // Keep status-based fallback message.
+        }
+        renderCatalogError(errText);
+        return;
+      }
+
+      const cat = await catalogRes.json();
+      els.shopTitle.textContent = cat.shop_name || "AutoCatalog WhatsApp";
+      els.waShopName.textContent = cat.shop_name || "AutoCatalog Store";
+      els.catalogMeta.textContent = `${cat.total_items} products loaded. Click any item to query its SKU.`;
+      els.catalogList.textContent = "";
+
+      for (const item of cat.items || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "catalog-item";
+        btn.addEventListener("click", () => sendMessage(item.sku || item.name));
+
+        const left = document.createElement("div");
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "catalog-item-name";
+        nameSpan.textContent = item.name;
+        const subSpan = document.createElement("span");
+        subSpan.className = "catalog-item-sub";
+        subSpan.textContent = `${item.sku} • ${item.category}`;
+        left.appendChild(nameSpan);
+        left.appendChild(subSpan);
+
+        const priceSpan = document.createElement("span");
+        priceSpan.className = "catalog-item-price";
+        priceSpan.textContent = formatProductPrice(item.price, item.currency);
+
+        btn.appendChild(left);
+        btn.appendChild(priceSpan);
+        els.catalogList.appendChild(btn);
+      }
+    } catch (_err) {
+      renderCatalogError("Failed to load catalog due to a network error.");
     }
   }
 
   async function loadInitialState() {
     try {
-      const [healthRes, catalogRes] = await Promise.all([
-        fetch("/health"),
-        fetch("/api/catalog"),
-      ]);
-
+      const healthRes = await fetch("/health");
       if (healthRes.ok) {
         const health = await healthRes.json();
         els.healthBadge.textContent = `Healthy • ${health.mode} • ${health.catalog.items} SKUs`;
         els.healthBadge.className = "badge badge-ok";
-      }
-
-      if (catalogRes.ok) {
-        const cat = await catalogRes.json();
-        els.shopTitle.textContent = cat.shop_name || "AutoCatalog WhatsApp";
-        els.waShopName.textContent = cat.shop_name || "AutoCatalog Store";
-        els.catalogMeta.textContent = `${cat.total_items} products loaded. Click any item to query its SKU.`;
-        els.catalogList.textContent = "";
-
-        for (const item of cat.items || []) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "catalog-item";
-          btn.addEventListener("click", () => sendMessage(item.sku || item.name));
-
-          const left = document.createElement("div");
-          const nameSpan = document.createElement("span");
-          nameSpan.className = "catalog-item-name";
-          nameSpan.textContent = item.name;
-          const subSpan = document.createElement("span");
-          subSpan.className = "catalog-item-sub";
-          subSpan.textContent = `${item.sku} • ${item.category}`;
-          left.appendChild(nameSpan);
-          left.appendChild(subSpan);
-
-          const priceSpan = document.createElement("span");
-          priceSpan.className = "catalog-item-price";
-          priceSpan.textContent =
-            item.price != null ? `₹${Math.round(item.price)}` : "Catalog";
-
-          btn.appendChild(left);
-          btn.appendChild(priceSpan);
-          els.catalogList.appendChild(btn);
-        }
+      } else {
+        els.healthBadge.textContent = `Degraded (HTTP ${healthRes.status})`;
       }
     } catch (_err) {
       els.healthBadge.textContent = "Server unreachable";
     }
 
+    await loadCatalog();
     updateStatusLine();
     appendSystemNote("Interactive simulator ready. No Meta credentials needed. Try a quick query or type below.");
   }
@@ -281,6 +345,7 @@
   els.resetChatBtn.addEventListener("click", () => {
     state.sessionId = `web-${Math.random().toString(36).slice(2, 10)}`;
     state.lang = "en";
+    els.sendBtn.disabled = false;
     els.chatThread.textContent = "";
     updateStatusLine();
     appendSystemNote("Started a fresh customer session (EN).");

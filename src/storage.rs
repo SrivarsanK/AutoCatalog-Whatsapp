@@ -11,6 +11,13 @@ use crate::i18n::Lang;
 
 const PRUNE_EVERY_N_CLAIMS: u64 = 64;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWebhookMessage {
+    pub message_id: String,
+    pub sender: String,
+    pub text: String,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("SQLite error: {0}")]
@@ -22,7 +29,7 @@ pub enum StorageError {
 }
 
 /// Persistent SQLite store for hashed per-user language preferences and
-/// atomic webhook `message.id` idempotency deduplication.
+/// durable webhook `message.id` inbox/idempotency tracking (`pending` -> `completed`).
 #[derive(Clone)]
 pub struct StateStore {
     conn: Arc<Mutex<Connection>>,
@@ -46,6 +53,7 @@ impl StateStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS user_languages (
                  sender_hash TEXT PRIMARY KEY,
@@ -54,11 +62,19 @@ impl StateStore {
              );
              CREATE TABLE IF NOT EXISTS processed_messages (
                  message_id TEXT PRIMARY KEY,
-                 received_at INTEGER NOT NULL
+                 sender TEXT NOT NULL DEFAULT '',
+                 body TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'completed',
+                 received_at INTEGER NOT NULL,
+                 completed_at INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_processed_messages_received_at
-                 ON processed_messages(received_at);",
+                 ON processed_messages(received_at);
+             CREATE INDEX IF NOT EXISTS idx_processed_messages_status
+                 ON processed_messages(status);",
         )?;
+
+        migrate_legacy_processed_messages(&conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -111,15 +127,19 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
-    /// Atomically claim a Meta `message.id`. Returns `Ok(true)` the first time a message ID
-    /// is observed and `Ok(false)` on any duplicate retry.
-    pub async fn claim_message_id(
+    /// Atomically persist a new Meta webhook message as `pending` before returning HTTP 200.
+    /// Returns `Ok(true)` if newly enqueued and `Ok(false)` if this `message_id` was already seen.
+    pub async fn enqueue_webhook_message(
         &self,
         message_id: &str,
+        sender: &str,
+        body: &str,
         ttl_secs: i64,
     ) -> Result<bool, StorageError> {
         let conn = Arc::clone(&self.conn);
         let msg_id = message_id.to_owned();
+        let sender_owned = sender.to_owned();
+        let body_owned = body.to_owned();
         let now = unix_now_secs();
         let should_prune = self
             .claim_counter
@@ -134,21 +154,105 @@ impl StateStore {
             if should_prune && ttl_secs > 0 {
                 let cutoff = now.saturating_sub(ttl_secs);
                 let _ = guard.execute(
-                    "DELETE FROM processed_messages WHERE received_at < ?1",
+                    "DELETE FROM processed_messages WHERE status = 'completed' AND received_at < ?1",
                     params![cutoff],
                 )?;
             }
 
             let inserted = guard.execute(
-                "INSERT OR IGNORE INTO processed_messages (message_id, received_at)
-                 VALUES (?1, ?2)",
-                params![msg_id, now],
+                "INSERT OR IGNORE INTO processed_messages (message_id, sender, body, status, received_at)
+                 VALUES (?1, ?2, ?3, 'pending', ?4)",
+                params![msg_id, sender_owned, body_owned, now],
             )?;
             Ok(inserted == 1)
         })
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
+
+    /// Mark an enqueued webhook message as `completed` and clear its payload fields
+    /// so customer message text and phone numbers are not retained after processing.
+    pub async fn mark_message_completed(&self, message_id: &str) -> Result<(), StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let msg_id = message_id.to_owned();
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            guard.execute(
+                "UPDATE processed_messages
+                 SET status = 'completed', sender = '', body = '', completed_at = ?2
+                 WHERE message_id = ?1",
+                params![msg_id, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Load all unfinished (`status = 'pending'`) webhook messages in insertion order
+    /// so a restart or crash recovers acknowledged work instead of losing it.
+    pub async fn load_pending_messages(&self) -> Result<Vec<PendingWebhookMessage>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let mut stmt = guard.prepare(
+                "SELECT message_id, sender, body
+                 FROM processed_messages
+                 WHERE status = 'pending' AND sender != ''
+                 ORDER BY rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PendingWebhookMessage {
+                        message_id: row.get(0)?,
+                        sender: row.get(1)?,
+                        text: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+}
+
+fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(processed_messages)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if !cols.iter().any(|c| c == "sender") {
+        conn.execute(
+            "ALTER TABLE processed_messages ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "body") {
+        conn.execute(
+            "ALTER TABLE processed_messages ADD COLUMN body TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "status") {
+        conn.execute(
+            "ALTER TABLE processed_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "completed_at") {
+        conn.execute(
+            "ALTER TABLE processed_messages ADD COLUMN completed_at INTEGER",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn hash_sender(sender: &str) -> String {

@@ -12,16 +12,14 @@ pub mod whatsapp;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
-
 use crate::bot::BotEngine;
 use crate::catalog::CatalogStore;
 use crate::config::{Config, RunMode};
-use crate::http::AppState;
+use crate::http::{AppState, WebhookDispatcher};
 use crate::rate_limit::KeyedLimiter;
 use crate::storage::StateStore;
 use crate::whatsapp::{
-    AdminNotifier, DryRunTransport, MetaCloudTransport, ReplyMode, WhatsAppTransport,
+    AdminNotifier, DryRunTransport, MetaCloudTransport, ReplyMode, TransportKind, WhatsAppTransport,
 };
 
 pub fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -66,21 +64,32 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
         None => ReplyMode::TextCard,
     };
 
-    let transport: Arc<dyn WhatsAppTransport> = match (&config.wa_token, &config.phone_id) {
-        (Some(token), Some(phone_id)) => Arc::new(MetaCloudTransport::new(
-            client,
-            &config.meta_api_base,
-            &config.meta_api_version,
-            phone_id,
-            token.clone(),
-        )),
-        _ => {
+    let (transport, transport_kind): (Arc<dyn WhatsAppTransport>, TransportKind) = match (
+        &config.wa_token,
+        &config.phone_id,
+    ) {
+        (Some(token), Some(phone_id)) => (
+            Arc::new(MetaCloudTransport::new(
+                client,
+                &config.meta_api_base,
+                &config.meta_api_version,
+                phone_id,
+                token.clone(),
+            )),
+            TransportKind::MetaCloud,
+        ),
+        _ if config.allow_dry_run_transport => {
             if config.run_mode == RunMode::Production {
                 tracing::warn!(
-                    "WA_TOKEN or PHONE_ID is unset; outbound webhook replies will use dry-run transport"
+                    "ALLOW_DRY_RUN_TRANSPORT=true without WA_TOKEN/PHONE_ID; outbound webhook replies will be discarded"
                 );
             }
-            Arc::new(DryRunTransport)
+            (Arc::new(DryRunTransport), TransportKind::DryRun)
+        }
+        _ => {
+            return Err(
+                    "Production mode requires WA_TOKEN and PHONE_ID (set SIMULATOR_ONLY=true or ALLOW_DRY_RUN_TRANSPORT=true for non-delivery runs)".into(),
+                );
         }
     };
 
@@ -93,17 +102,22 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
         config.support_contact.clone(),
     ));
 
-    let webhook_semaphore = Arc::new(Semaphore::new(config.max_webhook_concurrency));
+    let dispatcher = WebhookDispatcher::new(
+        Arc::clone(&bot),
+        storage.clone(),
+        transport,
+        config.max_webhook_concurrency,
+    );
 
     Ok(AppState {
         config: Arc::new(config),
         bot,
         catalog,
         storage,
-        transport,
+        transport_kind,
+        dispatcher,
         simulator_limiter,
         simulator_global_limiter,
-        webhook_semaphore,
         started_at: Instant::now(),
     })
 }

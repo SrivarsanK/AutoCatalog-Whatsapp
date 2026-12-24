@@ -10,7 +10,6 @@ use axum::http::{Request, StatusCode, header};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 use autocatalog_whatsapp::bot::BotEngine;
@@ -18,13 +17,15 @@ use autocatalog_whatsapp::build_http_client;
 use autocatalog_whatsapp::catalog::{CatalogStore, parse_catalog_csv, search_products};
 use autocatalog_whatsapp::config::{Config, ConfigError, RunMode, SecretString};
 use autocatalog_whatsapp::http::{
-    AppState, build_router, sign_webhook_body, verify_token_constant_time, verify_webhook_signature,
+    AppState, WebhookDispatcher, build_router, sign_webhook_body, verify_token_constant_time,
+    verify_webhook_signature,
 };
 use autocatalog_whatsapp::i18n::Lang;
 use autocatalog_whatsapp::rate_limit::KeyedLimiter;
 use autocatalog_whatsapp::storage::StateStore;
 use autocatalog_whatsapp::whatsapp::{
-    AdminNotifier, MemoryTransport, MetaCloudTransport, OutboundReply, ReplyMode, WhatsAppTransport,
+    AdminNotifier, MemoryTransport, MetaCloudTransport, OutboundReply, ReplyMode, TransportKind,
+    WhatsAppTransport,
 };
 
 const PARITY_CSV: &str = "\
@@ -56,7 +57,6 @@ async fn spawn_mock_server(app: Router) -> String {
 
 #[tokio::test]
 async fn parity_suite_matches_all_original_verify_js_cases() {
-    // Serve the exact 4-row CSV from verify.js over loopback HTTP.
     let mock_url =
         spawn_mock_server(Router::new().route("/csv", get(|| async { PARITY_CSV }))).await;
     let client = build_http_client().expect("http client");
@@ -146,7 +146,7 @@ async fn parity_suite_matches_all_original_verify_js_cases() {
             .contains("स्वागत")
     );
 
-    // Test 8: Admin Notification & 1/min Rate Limiting on Catalog Failure (now localized in Hindi!)
+    // Test 8: Admin Notification & 1/min Rate Limiting on Catalog Failure
     let failing_url = spawn_mock_server(
         Router::new().route("/fail", get(|| async { StatusCode::INTERNAL_SERVER_ERROR })),
     )
@@ -183,11 +183,9 @@ async fn parity_suite_matches_all_original_verify_js_cases() {
         .filter(|r| matches!(r, OutboundReply::Text { body, .. } if body.contains("System Error")))
         .collect();
     assert_eq!(admin_msgs.len(), 2);
-    let user_msg = first_err_replies
-        .iter()
-        .find(|r| {
-            matches!(r, OutboundReply::Text { to, body } if to == "12345" && body.contains("experiencing a temporary issue") && body.contains("support@test.com"))
-        });
+    let user_msg = first_err_replies.iter().find(|r| {
+        matches!(r, OutboundReply::Text { to, body } if to == "12345" && body.contains("experiencing a temporary issue") && body.contains("support@test.com"))
+    });
     assert!(user_msg.is_some());
 
     // Second error within 60s must throttle both admin alerts and ONLY send the user error reply.
@@ -223,7 +221,6 @@ async fn tamil_and_hindi_localized_errors_omit_undefined_when_support_contact_un
     );
     let transport = MemoryTransport::new();
 
-    // Switch to Tamil using Unicode script and trigger error.
     bot.handle_message("919900001111", "தமிழ்", &transport, None, None)
         .await;
     let switch_replies = transport.take_replies();
@@ -241,7 +238,6 @@ async fn tamil_and_hindi_localized_errors_omit_undefined_when_support_contact_un
     assert!(body.contains("தற்காலிக"));
     assert!(!body.contains("undefined"));
 
-    // Switch to Hindi and verify Hindi error fallback without contact.
     bot.handle_message("919900002222", "हिंदी", &transport, None, None)
         .await;
     let _ = transport.take_replies();
@@ -256,7 +252,7 @@ async fn tamil_and_hindi_localized_errors_omit_undefined_when_support_contact_un
 }
 
 #[tokio::test]
-async fn dual_mode_zero_commerce_manager_cards_and_smarter_search() {
+async fn dual_mode_zero_commerce_manager_cards_smarter_search_and_length_bounds() {
     let catalog = Arc::new(CatalogStore::bundled(300));
     let storage = StateStore::open(":memory:").expect("sqlite");
     let bot = BotEngine::new(
@@ -269,9 +265,9 @@ async fn dual_mode_zero_commerce_manager_cards_and_smarter_search() {
     );
     let transport = MemoryTransport::new();
 
-    // Price filter query: "kurti under 500" -> single ₹449 Jaipur Cotton Kurti card!
+    // Price filter query: "kurti <= 500" -> single ₹449 Jaipur Cotton Kurti card.
     let outcome = bot
-        .handle_message("919800000001", "kurti under 500", &transport, None, None)
+        .handle_message("919800000001", "kurti <= 500", &transport, None, None)
         .await;
     assert_eq!(outcome.matched_count, 1);
     let replies = transport.take_replies();
@@ -302,18 +298,26 @@ async fn dual_mode_zero_commerce_manager_cards_and_smarter_search() {
         .await;
     assert_eq!(outcome.matched_count, 10);
 
-    // Image card when image_url is a valid https URL and CATALOG_ID is absent.
-    let img_csv = "sku,name,category,description,keywords,price,currency,stock,image_url\nIMG1,Masala Chai,Tea,Spiced Assam tea,tea chai,199,INR,5,https://example.com/chai.jpg\n";
-    let custom = parse_catalog_csv(img_csv).expect("parse csv");
+    // Oversized descriptions must stay within Meta's 1024-char image caption and 4096-char text limits.
+    let huge_desc = "अ".repeat(3000);
+    let img_csv = format!(
+        "sku,name,category,description,keywords,price,currency,stock,image_url\nIMG1,Masala Chai,Tea,{huge_desc},tea chai,199,INR,5,https://example.com/chai.jpg\n"
+    );
+    let custom = parse_catalog_csv(&img_csv).expect("parse csv");
     let _ = transport.take_replies();
     bot.handle_message("919800000001", "chai", &transport, None, Some(&custom))
         .await;
     let img_replies = transport.take_replies();
-    assert!(matches!(
-        &img_replies[0],
-        OutboundReply::ImageCard { image_url, caption, .. }
-            if image_url == "https://example.com/chai.jpg" && caption.contains("₹199")
-    ));
+    match &img_replies[0] {
+        OutboundReply::ImageCard {
+            image_url, caption, ..
+        } => {
+            assert_eq!(image_url, "https://example.com/chai.jpg");
+            assert!(caption.contains("₹199"));
+            assert!(caption.chars().count() <= 1024);
+        }
+        other => panic!("expected ImageCard, got {other:?}"),
+    }
 
     // UTF-8 multi-byte > 100 char clamp must never panic.
     let long_tamil = "த".repeat(140);
@@ -324,7 +328,7 @@ async fn dual_mode_zero_commerce_manager_cards_and_smarter_search() {
 }
 
 #[tokio::test]
-async fn stale_cache_fallback_and_single_flight_coalescing() {
+async fn stale_cache_fallback_single_flight_and_failed_refresh_backoff() {
     let calls = Arc::new(AtomicUsize::new(0));
     let fail_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -349,13 +353,16 @@ async fn stale_cache_fallback_and_single_flight_coalescing() {
     ))
     .await;
 
-    let store = Arc::new(CatalogStore::remote(
-        format!("{mock_url}/sheet.csv"),
-        build_http_client().expect("http client"),
-        1,
-    ));
+    let store = Arc::new(
+        CatalogStore::remote(
+            format!("{mock_url}/sheet.csv"),
+            build_http_client().expect("http client"),
+            1,
+        )
+        .with_failure_backoff(Duration::from_secs(10)),
+    );
 
-    // Fire 8 concurrent cold-cache requests -> single-flight must perform only 1 upstream fetch!
+    // 8 concurrent cold-cache requests -> exactly 1 upstream GET.
     let mut handles = Vec::new();
     for _ in 0..8 {
         let s = Arc::clone(&store);
@@ -366,38 +373,76 @@ async fn stale_cache_fallback_and_single_flight_coalescing() {
         assert_eq!(res.products.len(), 4);
         assert!(!res.served_stale);
     }
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "single-flight must coalesce concurrent refreshes"
-    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Expire TTL and fail upstream -> must serve stale cached data gracefully!
+    // Expire TTL, break upstream, and fire 6 concurrent expired-cache requests:
+    // failure backoff must coalesce waiters so upstream is hit ONLY ONCE more (total = 2)!
     tokio::time::sleep(Duration::from_millis(1100)).await;
     fail_now.store(true, Ordering::SeqCst);
 
-    let stale_res = store
-        .fetch_catalog()
-        .await
-        .expect("should fall back to stale cache");
-    assert!(stale_res.served_stale);
-    assert!(stale_res.fetch_error.is_some());
-    assert_eq!(stale_res.products.len(), 4);
-    assert!(store.health_snapshot().await.stale);
+    let mut fail_handles = Vec::new();
+    for _ in 0..6 {
+        let s = Arc::clone(&store);
+        fail_handles.push(tokio::spawn(async move { s.fetch_catalog().await }));
+    }
+    for h in fail_handles {
+        let res = h
+            .await
+            .expect("join")
+            .expect("should fall back to stale cache");
+        assert!(res.served_stale);
+        assert!(res.fetch_error.is_some());
+        assert_eq!(res.products.len(), 4);
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "failed expired-cache refresh must coalesce waiting callers via retry backoff"
+    );
+    let snap = store.health_snapshot().await;
+    assert!(snap.stale);
+    assert!(snap.cache_age_secs.unwrap_or(0) >= 1);
 }
 
 #[test]
-fn config_fails_closed_in_production_and_redacts_secrets() {
-    let missing_secret = test_config_with(&[("VERIFY_TOKEN", "tok")]);
+fn config_fails_closed_on_secrets_transport_and_http_meta_base() {
     assert!(matches!(
-        missing_secret,
+        test_config_with(&[("VERIFY_TOKEN", "tok")]),
         Err(ConfigError::MissingRequired("APP_SECRET"))
     ));
 
-    let blank_verify = test_config_with(&[("APP_SECRET", "sec"), ("VERIFY_TOKEN", "   ")]);
     assert!(matches!(
-        blank_verify,
+        test_config_with(&[("APP_SECRET", "sec"), ("VERIFY_TOKEN", "   ")]),
         Err(ConfigError::MissingRequired("VERIFY_TOKEN"))
+    ));
+
+    // Production without WA_TOKEN or PHONE_ID must fail closed unless ALLOW_DRY_RUN_TRANSPORT=true.
+    assert!(matches!(
+        test_config_with(&[("APP_SECRET", "sec"), ("VERIFY_TOKEN", "tok")]),
+        Err(ConfigError::MissingRequired("WA_TOKEN"))
+    ));
+    assert!(matches!(
+        test_config_with(&[
+            ("APP_SECRET", "sec"),
+            ("VERIFY_TOKEN", "tok"),
+            ("WA_TOKEN", "wa")
+        ]),
+        Err(ConfigError::MissingRequired("PHONE_ID"))
+    ));
+
+    // Production rejects cleartext http:// META_API_BASE (CWE-319).
+    assert!(matches!(
+        test_config_with(&[
+            ("APP_SECRET", "sec"),
+            ("VERIFY_TOKEN", "tok"),
+            ("WA_TOKEN", "wa"),
+            ("PHONE_ID", "pid"),
+            ("META_API_BASE", "http://graph.example.com"),
+        ]),
+        Err(ConfigError::InvalidValue {
+            key: "META_API_BASE",
+            ..
+        })
     ));
 
     let sim_ok = test_config_with(&[("SIMULATOR_ONLY", "true")]).expect("simulator_only allowed");
@@ -407,11 +452,14 @@ fn config_fails_closed_in_production_and_redacts_secrets() {
     let prod_ok = test_config_with(&[
         ("APP_SECRET", "super-secret"),
         ("VERIFY_TOKEN", "verify-tok"),
+        ("WA_TOKEN", "wa-secret-token"),
+        ("PHONE_ID", "100200300"),
     ])
     .expect("prod config valid");
     let dbg = format!("{prod_ok:?}");
     assert!(!dbg.contains("super-secret"));
     assert!(!dbg.contains("verify-tok"));
+    assert!(!dbg.contains("wa-secret-token"));
     assert!(dbg.contains("[REDACTED]"));
 }
 
@@ -459,7 +507,7 @@ fn hmac_and_verify_token_helpers_are_fail_closed() {
 }
 
 #[tokio::test]
-async fn sqlite_persists_user_language_across_restarts_without_plaintext_phone() {
+async fn sqlite_persists_languages_without_plaintext_phone_and_recovers_pending_webhooks() {
     let tmp = tempfile::NamedTempFile::new().expect("temp db file");
     let path = tmp.path().to_string_lossy().to_string();
 
@@ -473,19 +521,64 @@ async fn sqlite_persists_user_language_across_restarts_without_plaintext_phone()
             .set_user_language("919876543210", Lang::Ta)
             .await
             .expect("save lang");
+        store
+            .set_user_language("919700001111", Lang::Ta)
+            .await
+            .expect("save pending sender lang");
+
+        // Simulate a webhook message enqueued before an unexpected crash.
+        let inserted = store
+            .enqueue_webhook_message("wamid.crash.1", "919700001111", "hi", 86_400)
+            .await
+            .expect("enqueue pending");
+        assert!(inserted);
     }
 
-    // Reopen fresh connection from disk.
+    // Reopen fresh connection from disk -> resume pending work and drain cleanly!
     let reopened = StateStore::open(&path).expect("reopen sqlite");
     assert_eq!(
         reopened.get_user_language("919876543210").await.unwrap(),
         Lang::Ta
     );
 
-    // Ensure raw phone number is hashed, never stored in plaintext.
+    let catalog = Arc::new(CatalogStore::bundled(300));
+    let bot = Arc::new(BotEngine::new(
+        catalog,
+        reopened.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(50),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let transport = Arc::new(MemoryTransport::new());
+    let dispatcher = WebhookDispatcher::new(bot, reopened.clone(), transport.clone(), 8);
+
+    let resumed = dispatcher.resume_pending().await;
+    assert_eq!(resumed, 1, "pending message must be recovered on restart");
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+
+    let replies = transport.take_replies();
+    assert_eq!(replies.len(), 1);
+    assert!(matches!(
+        &replies[0],
+        OutboundReply::Text { body, .. } if body.contains("பட்டியலுக்கு வருக")
+    ));
+
+    // Pending queue is now empty and duplicate redelivery is skipped.
+    assert!(reopened.load_pending_messages().await.unwrap().is_empty());
+    let dup = reopened
+        .enqueue_webhook_message("wamid.crash.1", "919700001111", "hi", 86_400)
+        .await
+        .unwrap();
+    assert!(!dup);
+
+    // Ensure user_languages never writes plaintext phone numbers to disk.
     let raw_bytes = std::fs::read(&path).expect("read db file");
     let raw_str = String::from_utf8_lossy(&raw_bytes);
-    assert!(!raw_str.contains("919876543210"));
+    assert!(
+        !raw_str.contains("919876543210"),
+        "user_languages must store SHA-256 hashes, never plaintext phone numbers"
+    );
 }
 
 #[tokio::test]
@@ -515,7 +608,6 @@ async fn per_sender_rate_limiter_isolates_senders() {
     assert!(!r2.rate_limited);
     assert!(r3.rate_limited);
 
-    // Distinct sender_b MUST NOT be blocked by sender_a's quota!
     let rb = bot
         .handle_message("sender_b", "hi", &transport, None, None)
         .await;
@@ -524,10 +616,12 @@ async fn per_sender_rate_limiter_isolates_senders() {
 }
 
 #[tokio::test]
-async fn webhook_routes_enforce_security_batched_messages_and_idempotent_dedup() {
+async fn webhook_routes_enforce_security_ordered_batch_and_idempotent_dedup() {
     let cfg = test_config_with(&[
         ("APP_SECRET", "test-app-secret"),
         ("VERIFY_TOKEN", "test-verify-token"),
+        ("WA_TOKEN", "test-wa-token"),
+        ("PHONE_ID", "test-phone-id"),
         ("DB_PATH", ":memory:"),
         ("SIMULATOR_ENABLED", "true"),
     ])
@@ -544,16 +638,18 @@ async fn webhook_routes_enforce_security_batched_messages_and_idempotent_dedup()
         ReplyMode::TextCard,
         None,
     ));
+    let dispatcher =
+        WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), transport.clone(), 16);
 
     let state = AppState {
         config: Arc::new(cfg),
         bot,
         catalog,
         storage,
-        transport: transport.clone(),
+        transport_kind: TransportKind::MetaCloud,
+        dispatcher: dispatcher.clone(),
         simulator_limiter: KeyedLimiter::per_minute(60),
         simulator_global_limiter: KeyedLimiter::per_minute(300),
-        webhook_semaphore: Arc::new(Semaphore::new(16)),
         started_at: Instant::now(),
     };
     let app = build_router(state);
@@ -594,7 +690,8 @@ async fn webhook_routes_enforce_security_batched_messages_and_idempotent_dedup()
     let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body_bytes[..], b"challenge_xyz");
 
-    // 3. POST /webhook rejects unsigned payload with 403
+    // 3. Same sender sends `tamil` then `hi` in ONE batch -> strict FIFO order must reply in Tamil!
+    // Plus a second distinct sender in entry[1] -> all 3 messages processed!
     let batched_payload = json!({
         "entry": [
             {
@@ -602,8 +699,8 @@ async fn webhook_routes_enforce_security_batched_messages_and_idempotent_dedup()
                     {
                         "value": {
                             "messages": [
-                                { "id": "wamid.1", "from": "911111111111", "type": "text", "text": { "body": "hi" } },
-                                { "id": "wamid.2", "from": "912222222222", "type": "text", "text": { "body": "basmati" } }
+                                { "id": "wamid.1", "from": "911111111111", "type": "text", "text": { "body": "tamil" } },
+                                { "id": "wamid.2", "from": "911111111111", "type": "text", "text": { "body": "hi" } }
                             ]
                         }
                     }
@@ -638,7 +735,6 @@ async fn webhook_routes_enforce_security_batched_messages_and_idempotent_dedup()
         .unwrap();
     assert_eq!(unsigned_resp.status(), StatusCode::FORBIDDEN);
 
-    // 4. POST /webhook accepts valid HMAC signature and processes ALL 3 batched messages
     let sig = sign_webhook_body("test-app-secret", batched_payload.as_bytes());
     let signed_resp = app
         .clone()
@@ -655,20 +751,25 @@ async fn webhook_routes_enforce_security_batched_messages_and_idempotent_dedup()
         .unwrap();
     assert_eq!(signed_resp.status(), StatusCode::OK);
 
-    // Wait briefly for spawned webhook worker tasks to complete.
-    for _ in 0..40 {
-        if transport.snapshot().len() == 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        transport.snapshot().len(),
-        3,
-        "all 3 batched messages across 2 entries must be processed"
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    let replies = transport.snapshot();
+    assert_eq!(replies.len(), 3, "all 3 batched messages must be processed");
+
+    let sender1_replies: Vec<&str> = replies
+        .iter()
+        .filter_map(|r| match r {
+            OutboundReply::Text { to, body } if to == "911111111111" => Some(body.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sender1_replies.len(), 2);
+    assert!(sender1_replies[0].contains("தமிழுக்கு"));
+    assert!(
+        sender1_replies[1].contains("பட்டியலுக்கு வருக"),
+        "second message from same sender must observe persisted Tamil preference in FIFO order"
     );
 
-    // 5. Replay exact same signed webhook (Meta retry) -> 0 duplicate replies!
+    // 4. Replay exact same signed webhook (Meta retry) -> 0 duplicate replies!
     let retry_resp = app
         .clone()
         .oneshot(
@@ -683,11 +784,135 @@ async fn webhook_routes_enforce_security_batched_messages_and_idempotent_dedup()
         .await
         .unwrap();
     assert_eq!(retry_resp.status(), StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(dispatcher.drain(Duration::from_secs(2)).await);
     assert_eq!(
         transport.snapshot().len(),
         3,
         "duplicate message IDs must be deduplicated"
+    );
+}
+
+#[tokio::test]
+async fn simulator_isolates_admin_alerts_and_hides_upstream_sheet_url() {
+    let failing_url = spawn_mock_server(Router::new().route(
+        "/secret-token-path/csv",
+        get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+    ))
+    .await;
+
+    let cfg = test_config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ADMIN_PHONE", "919000012345"),
+        (
+            "SHEET_CSV_URL",
+            &format!("{failing_url}/secret-token-path/csv"),
+        ),
+    ])
+    .expect("config");
+
+    let catalog = Arc::new(CatalogStore::remote(
+        format!("{failing_url}/secret-token-path/csv"),
+        build_http_client().expect("http client"),
+        300,
+    ));
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let admin = Arc::new(AdminNotifier::new(Some("919000012345".to_owned())));
+    let bot = Arc::new(BotEngine::new(
+        Arc::clone(&catalog),
+        storage.clone(),
+        admin,
+        KeyedLimiter::per_minute(50),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let live_transport = Arc::new(MemoryTransport::new());
+    let dispatcher =
+        WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), live_transport.clone(), 8);
+
+    let state = AppState {
+        config: Arc::new(cfg),
+        bot: Arc::clone(&bot),
+        catalog,
+        storage,
+        transport_kind: TransportKind::DryRun,
+        dispatcher,
+        simulator_limiter: KeyedLimiter::per_minute(60),
+        simulator_global_limiter: KeyedLimiter::per_minute(300),
+        started_at: Instant::now(),
+    };
+    let app = build_router(state);
+
+    // 1. /api/catalog failure must NOT leak SHEET_CSV_URL or secret path.
+    let cat_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/catalog")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cat_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let cat_body = String::from_utf8(
+        cat_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!cat_body.contains("secret-token-path"));
+
+    // 2. Simulated failure must NEVER leak ADMIN_PHONE or consume the live AdminNotifier cooldown.
+    let sim_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/simulate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "session_id": "pub-caller", "message": "all" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sim_res.status(), StatusCode::OK);
+    let sim_body = String::from_utf8(
+        sim_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !sim_body.contains("919000012345"),
+        "simulator response must never expose ADMIN_PHONE"
+    );
+    assert!(
+        !sim_body.contains("System Error"),
+        "simulator response must never include admin alert text"
+    );
+
+    // 3. Subsequent LIVE message failure MUST still receive its admin alerts (cooldown untouched!).
+    bot.handle_message("919888888888", "all", live_transport.as_ref(), None, None)
+        .await;
+    let live_replies = live_transport.take_replies();
+    let admin_alerts = live_replies
+        .iter()
+        .filter(|r| r.recipient() == "919000012345")
+        .count();
+    assert_eq!(
+        admin_alerts, 2,
+        "live admin alerts must not be suppressed by earlier simulator failures"
     );
 }
 
@@ -698,7 +923,6 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
     let state = autocatalog_whatsapp::build_app_state(cfg).expect("app state");
     let app = build_router(state);
 
-    // GET / returns embedded HTML with strict CSP (no unsafe-inline).
     let root = app
         .clone()
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -713,7 +937,6 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
         .unwrap();
     assert!(!csp.contains("unsafe-inline"));
 
-    // GET /health returns status ok without secrets.
     let health = app
         .clone()
         .oneshot(
@@ -729,6 +952,7 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
         serde_json::from_slice(&health.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(h_json["status"], "ok");
     assert_eq!(h_json["mode"], "simulator_only");
+    assert_eq!(h_json["transport"], "dry_run");
 
     // POST /webhook MUST STILL fail closed (403) in simulator_only mode when APP_SECRET is unset!
     let wh = app
@@ -745,7 +969,6 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
         .unwrap();
     assert_eq!(wh.status(), StatusCode::FORBIDDEN);
 
-    // POST /api/simulate switches to Tamil and persists across turns in same session.
     let sim1 = app
         .clone()
         .oneshot(
@@ -794,7 +1017,6 @@ async fn simulator_ui_health_and_api_work_without_meta_credentials() {
         "முழு தயாரிப்பு பட்டியல்"
     );
 
-    // POST /api/simulate supports pasting a custom CSV inline.
     let sim_custom = app
         .clone()
         .oneshot(

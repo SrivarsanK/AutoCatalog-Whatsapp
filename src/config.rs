@@ -44,7 +44,7 @@ impl RunMode {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error(
-        "missing or empty required environment variable `{0}` (set SIMULATOR_ONLY=true for local demo without Meta webhook credentials)"
+        "missing or empty required environment variable `{0}` (set SIMULATOR_ONLY=true for local demo without Meta credentials)"
     )]
     MissingRequired(&'static str),
     #[error("invalid value for `{key}`: {reason}")]
@@ -57,6 +57,7 @@ pub struct Config {
     pub port: u16,
     pub run_mode: RunMode,
     pub simulator_enabled: bool,
+    pub allow_dry_run_transport: bool,
     pub app_secret: Option<SecretString>,
     pub verify_token: Option<SecretString>,
     pub wa_token: Option<SecretString>,
@@ -109,8 +110,27 @@ impl Config {
             Some("false" | "0" | "no")
         );
 
+        let allow_dry_run_transport = run_mode == RunMode::SimulatorOnly
+            || matches!(
+                get_trimmed("ALLOW_DRY_RUN_TRANSPORT")
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("true" | "1" | "yes")
+            );
+
+        let allow_insecure_meta_base = matches!(
+            get_trimmed("ALLOW_INSECURE_META_API_BASE")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("true" | "1" | "yes")
+        );
+
         let app_secret = get_trimmed("APP_SECRET").map(SecretString::new);
         let verify_token = get_trimmed("VERIFY_TOKEN").map(SecretString::new);
+        let wa_token = get_trimmed("WA_TOKEN").map(SecretString::new);
+        let phone_id = get_trimmed("PHONE_ID");
 
         if run_mode == RunMode::Production {
             if app_secret.as_ref().is_none_or(SecretString::is_empty) {
@@ -118,6 +138,14 @@ impl Config {
             }
             if verify_token.as_ref().is_none_or(SecretString::is_empty) {
                 return Err(ConfigError::MissingRequired("VERIFY_TOKEN"));
+            }
+            if !allow_dry_run_transport {
+                if wa_token.as_ref().is_none_or(SecretString::is_empty) {
+                    return Err(ConfigError::MissingRequired("WA_TOKEN"));
+                }
+                if phone_id.is_none() {
+                    return Err(ConfigError::MissingRequired("PHONE_ID"));
+                }
             }
         }
 
@@ -141,6 +169,7 @@ impl Config {
             .unwrap_or_else(|| "https://graph.facebook.com".to_owned())
             .trim_end_matches('/')
             .to_owned();
+        validate_meta_api_base(&meta_api_base, run_mode, allow_insecure_meta_base)?;
 
         let meta_api_version = get_trimmed("META_API_VERSION")
             .or_else(|| get_trimmed("META_GRAPH_VERSION"))
@@ -165,10 +194,11 @@ impl Config {
             port,
             run_mode,
             simulator_enabled,
+            allow_dry_run_transport,
             app_secret,
             verify_token,
-            wa_token: get_trimmed("WA_TOKEN").map(SecretString::new),
-            phone_id: get_trimmed("PHONE_ID"),
+            wa_token,
+            phone_id,
             catalog_id: get_trimmed("CATALOG_ID"),
             meta_api_base,
             meta_api_version,
@@ -186,6 +216,34 @@ impl Config {
 
     pub fn has_native_catalog(&self) -> bool {
         self.catalog_id.is_some()
+    }
+
+    pub fn has_live_transport_credentials(&self) -> bool {
+        self.wa_token.as_ref().is_some_and(|t| !t.is_empty()) && self.phone_id.is_some()
+    }
+}
+
+fn validate_meta_api_base(
+    raw_url: &str,
+    run_mode: RunMode,
+    allow_insecure_meta_base: bool,
+) -> Result<(), ConfigError> {
+    let parsed = url::Url::parse(raw_url).map_err(|e| ConfigError::InvalidValue {
+        key: "META_API_BASE",
+        reason: e.to_string(),
+    })?;
+
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if allow_insecure_meta_base || run_mode == RunMode::SimulatorOnly => Ok(()),
+        "http" => Err(ConfigError::InvalidValue {
+            key: "META_API_BASE",
+            reason: "must use https scheme in production (set ALLOW_INSECURE_META_API_BASE=true only for local testing)".to_owned(),
+        }),
+        _ => Err(ConfigError::InvalidValue {
+            key: "META_API_BASE",
+            reason: "must use https scheme".to_owned(),
+        }),
     }
 }
 

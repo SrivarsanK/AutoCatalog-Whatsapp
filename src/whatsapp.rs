@@ -14,6 +14,22 @@ use crate::config::SecretString;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportKind {
+    MetaCloud,
+    DryRun,
+}
+
+impl TransportKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MetaCloud => "meta_cloud",
+            Self::DryRun => "dry_run",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ReplyMode {
@@ -59,6 +75,15 @@ pub enum OutboundReply {
 }
 
 impl OutboundReply {
+    pub fn recipient(&self) -> &str {
+        match self {
+            Self::Text { to, .. }
+            | Self::SingleProduct { to, .. }
+            | Self::ProductList { to, .. }
+            | Self::ImageCard { to, .. } => to.as_str(),
+        }
+    }
+
     /// Convert into the exact Meta WhatsApp Cloud API `/messages` JSON wire format.
     pub fn to_meta_json(&self) -> Value {
         match self {

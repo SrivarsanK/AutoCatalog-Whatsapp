@@ -124,7 +124,15 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 
 ### Render (Blueprint)
 
-This repository includes [`render.yaml`](render.yaml) configured for Docker deployment with `/health` checks. Connect the repository on Render, keep `SIMULATOR_ONLY=true` for an instant public demo, or switch `SIMULATOR_ONLY=false` and add your Meta secrets for live WhatsApp traffic.
+This repository includes [`render.yaml`](render.yaml) configured on Render's Free plan as a **demo-only interactive simulator** (`SIMULATOR_ONLY=true`, `DB_PATH=/tmp/autocatalog.db`).
+
+> Important: Render Free instances use an ephemeral filesystem that resets on restart, redeploy, or idle spin-down, and cannot attach persistent disks. Keep the free Blueprint strictly for demo/simulator traffic.
+
+For **live production WhatsApp traffic** on Render:
+1. Upgrade the service to a disk-capable Render plan (for example `starter` or higher).
+2. Attach a **Render Persistent Disk** (for example mounted at `/var/data`) and set `DB_PATH=/var/data/autocatalog.db` so SQLite retains customer language preferences and `message.id` deduplication history across restarts.
+3. Set `SIMULATOR_ONLY=false` and configure `APP_SECRET`, `VERIFY_TOKEN`, `WA_TOKEN`, `PHONE_ID`, and `SHEET_CSV_URL` (plus optional `CATALOG_ID` and `ADMIN_PHONE`).
+4. Verify `GET /health` reports `"status": "ok"` and `"transport": "meta_cloud"` before pointing Meta Webhooks to `/webhook`.
 
 ### GitHub Container Registry (GHCR)
 

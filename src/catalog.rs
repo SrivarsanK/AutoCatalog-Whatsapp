@@ -77,17 +77,23 @@ enum CatalogSource {
     },
 }
 
+const DEFAULT_FAILURE_BACKOFF_SECS: u64 = 15;
+
 #[derive(Default)]
 struct CacheState {
     products: Arc<Vec<Product>>,
     last_fetch: Option<Instant>,
+    last_failed_refresh: Option<Instant>,
+    last_error: Option<String>,
     stale: bool,
 }
 
-/// Thread-safe catalog cache with single-flight refresh coalescing and stale-cache fallback.
+/// Thread-safe catalog cache with single-flight refresh coalescing, failure backoff,
+/// and stale-cache fallback.
 pub struct CatalogStore {
     source: CatalogSource,
     ttl: Duration,
+    failure_backoff: Duration,
     cache: RwLock<CacheState>,
     refresh_lock: Mutex<()>,
 }
@@ -97,6 +103,7 @@ impl CatalogStore {
         Self {
             source: CatalogSource::BundledSample,
             ttl: Duration::from_secs(ttl_secs.max(1)),
+            failure_backoff: Duration::from_secs(DEFAULT_FAILURE_BACKOFF_SECS),
             cache: RwLock::new(CacheState::default()),
             refresh_lock: Mutex::new(()),
         }
@@ -106,15 +113,23 @@ impl CatalogStore {
         Self {
             source: CatalogSource::RemoteCsv { url, client },
             ttl: Duration::from_secs(ttl_secs.max(1)),
+            failure_backoff: Duration::from_secs(DEFAULT_FAILURE_BACKOFF_SECS),
             cache: RwLock::new(CacheState::default()),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_failure_backoff(mut self, backoff: Duration) -> Self {
+        self.failure_backoff = backoff;
+        self
     }
 
     pub async fn clear_cache(&self) {
         let mut guard = self.cache.write().await;
         guard.products = Arc::new(Vec::new());
         guard.last_fetch = None;
+        guard.last_failed_refresh = None;
+        guard.last_error = None;
         guard.stale = false;
     }
 
@@ -131,20 +146,14 @@ impl CatalogStore {
         }
     }
 
-    /// Fetch catalog using fresh cache when valid, coalescing concurrent refreshes,
+    /// Fetch catalog using fresh cache when valid, coalescing concurrent refreshes
+    /// (including recent failure backoff so waiters do not hammer a down upstream),
     /// and falling back to stale cached items on upstream outage.
     pub async fn fetch_catalog(&self) -> Result<CatalogFetchOutcome, CatalogError> {
         {
             let guard = self.cache.read().await;
-            if let Some(last) = guard.last_fetch
-                && last.elapsed() < self.ttl
-                && !guard.products.is_empty()
-            {
-                return Ok(CatalogFetchOutcome {
-                    products: Arc::clone(&guard.products),
-                    served_stale: guard.stale,
-                    fetch_error: None,
-                });
+            if let Some(outcome) = self.try_serve_from_cache(&guard) {
+                return Ok(outcome);
             }
         }
 
@@ -153,15 +162,8 @@ impl CatalogStore {
 
         {
             let guard = self.cache.read().await;
-            if let Some(last) = guard.last_fetch
-                && last.elapsed() < self.ttl
-                && !guard.products.is_empty()
-            {
-                return Ok(CatalogFetchOutcome {
-                    products: Arc::clone(&guard.products),
-                    served_stale: guard.stale,
-                    fetch_error: None,
-                });
+            if let Some(outcome) = self.try_serve_from_cache(&guard) {
+                return Ok(outcome);
             }
         }
 
@@ -181,6 +183,8 @@ impl CatalogStore {
                 }
                 guard.products = Arc::clone(&products);
                 guard.last_fetch = Some(Instant::now());
+                guard.last_failed_refresh = None;
+                guard.last_error = None;
                 guard.stale = false;
                 Ok(CatalogFetchOutcome {
                     products,
@@ -192,6 +196,8 @@ impl CatalogStore {
                 let err_msg = err.to_string();
                 tracing::error!(error = %err_msg, "Failed to fetch or parse catalog CSV");
                 let mut guard = self.cache.write().await;
+                guard.last_failed_refresh = Some(Instant::now());
+                guard.last_error = Some(err_msg.clone());
                 if !guard.products.is_empty() {
                     guard.stale = true;
                     tracing::warn!(
@@ -209,15 +215,42 @@ impl CatalogStore {
         }
     }
 
+    fn try_serve_from_cache(&self, guard: &CacheState) -> Option<CatalogFetchOutcome> {
+        if guard.products.is_empty() {
+            return None;
+        }
+        if let Some(last) = guard.last_fetch
+            && last.elapsed() < self.ttl
+        {
+            return Some(CatalogFetchOutcome {
+                products: Arc::clone(&guard.products),
+                served_stale: guard.stale,
+                fetch_error: None,
+            });
+        }
+        // Coalesce waiting callers behind a failed refresh backoff while preserving last_fetch.
+        if let Some(failed_at) = guard.last_failed_refresh
+            && failed_at.elapsed() < self.failure_backoff
+        {
+            return Some(CatalogFetchOutcome {
+                products: Arc::clone(&guard.products),
+                served_stale: true,
+                fetch_error: guard.last_error.clone(),
+            });
+        }
+        None
+    }
+
     async fn load_from_source(&self) -> Result<Vec<Product>, CatalogError> {
         match &self.source {
             CatalogSource::BundledSample => parse_catalog_csv(BUNDLED_SAMPLE_CSV),
             CatalogSource::RemoteCsv { url, client } => {
+                // Strip the configured URL from reqwest errors so secret Sheet tokens never leak.
                 let response = client
                     .get(url)
                     .send()
                     .await
-                    .map_err(|e| CatalogError::Fetch(e.to_string()))?;
+                    .map_err(|e| CatalogError::Fetch(e.without_url().to_string()))?;
 
                 if !response.status().is_success() {
                     return Err(CatalogError::Fetch(format!(
@@ -229,7 +262,7 @@ impl CatalogStore {
                 let body = response
                     .text()
                     .await
-                    .map_err(|e| CatalogError::Fetch(e.to_string()))?;
+                    .map_err(|e| CatalogError::Fetch(e.without_url().to_string()))?;
                 parse_catalog_csv(&body)
             }
         }
@@ -421,9 +454,24 @@ fn score_product(product: &Product, text_query: &str, query_tokens: &[String]) -
     Some(20 + exact_token_hits * 5)
 }
 
-/// Extract optional upper price bound such as `"kurti under 500"`, `"shirt < 1000"`, `"below 300"`.
+/// Extract optional upper price bound such as `"kurti under 500"`, `"shirt <= 1000"`, `"below 300"`.
 fn extract_price_filter(query: &str) -> (String, Option<f64>) {
-    let normalized = query.replace("<=", " <= ").replace('<', " < ");
+    // Single-pass operator spacing so `<=` stays intact and is not split by `<`.
+    let mut normalized = String::with_capacity(query.len() + 8);
+    let mut chars = query.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            normalized.push(' ');
+            normalized.push('<');
+            if chars.peek() == Some(&'=') {
+                normalized.push('=');
+                let _ = chars.next();
+            }
+            normalized.push(' ');
+        } else {
+            normalized.push(ch);
+        }
+    }
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
     let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
     let mut max_price: Option<f64> = None;
@@ -567,5 +615,13 @@ mod tests {
         let cheap = search_products(&items, "under 300");
         assert!(!cheap.is_empty());
         assert!(cheap.iter().all(|p| p.price.is_some_and(|v| v <= 300.0)));
+
+        let lte_kurtis = search_products(&items, "kurti <= 500");
+        assert_eq!(lte_kurtis.len(), 1);
+        assert_eq!(lte_kurtis[0].sku, "SKU-101");
+
+        let compact_lte = search_products(&items, "kurti<=449");
+        assert_eq!(compact_lte.len(), 1);
+        assert_eq!(compact_lte[0].sku, "SKU-101");
     }
 }

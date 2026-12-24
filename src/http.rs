@@ -1,5 +1,7 @@
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -11,16 +13,18 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tower_http::trace::TraceLayer;
 
-use crate::bot::BotEngine;
+use crate::bot::{BotEngine, DispatchContext};
 use crate::catalog::{CatalogHealth, CatalogStore, Product, parse_catalog_csv};
-use crate::config::Config;
+use crate::config::{Config, RunMode};
 use crate::i18n::Lang;
 use crate::rate_limit::KeyedLimiter;
 use crate::storage::StateStore;
-use crate::whatsapp::{MemoryTransport, OutboundReply, ReplyMode, WhatsAppTransport};
+use crate::whatsapp::{
+    MemoryTransport, OutboundReply, ReplyMode, TransportKind, WhatsAppTransport,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -34,16 +38,175 @@ const SIMULATOR_JS: &str = include_str!("../assets/simulator.js");
 
 const SIMULATOR_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' https: data:; base-uri 'none'; frame-ancestors 'none'";
 
+#[derive(Debug, Clone)]
+struct QueuedMessage {
+    message_id: Option<String>,
+    sender: String,
+    text: String,
+}
+
+/// Ordered per-sender webhook dispatcher with cross-sender bounded concurrency,
+/// durable SQLite `pending -> completed` recovery, and graceful shutdown draining.
+#[derive(Clone)]
+pub struct WebhookDispatcher {
+    bot: Arc<BotEngine>,
+    storage: StateStore,
+    transport: Arc<dyn WhatsAppTransport>,
+    semaphore: Arc<Semaphore>,
+    sender_queues: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedMessage>>>>,
+    in_flight: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl WebhookDispatcher {
+    pub fn new(
+        bot: Arc<BotEngine>,
+        storage: StateStore,
+        transport: Arc<dyn WhatsAppTransport>,
+        max_concurrency: usize,
+    ) -> Self {
+        Self {
+            bot,
+            storage,
+            transport,
+            semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            sender_queues: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            drained: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Dispatch a message in strict FIFO order for its sender while allowing distinct
+    /// senders to process concurrently up to `max_concurrency`.
+    pub fn dispatch(&self, message_id: Option<String>, sender: String, text: String) {
+        let item = QueuedMessage {
+            message_id,
+            sender: sender.clone(),
+            text,
+        };
+
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+
+        let mut queues = self
+            .sender_queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(tx) = queues.get(&sender)
+            && tx.send(item.clone()).is_ok()
+        {
+            return;
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<QueuedMessage>();
+        let _ = tx.send(item);
+        queues.insert(sender.clone(), tx);
+        drop(queues);
+
+        let dispatcher = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let next_msg = match rx.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        // Remove idle queue under lock so no new messages are lost in the race.
+                        let mut queues = dispatcher
+                            .sender_queues
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match rx.try_recv() {
+                            Ok(m) => Some(m),
+                            Err(_) => {
+                                queues.remove(&sender);
+                                None
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
+                };
+
+                let Some(msg) = next_msg else {
+                    break;
+                };
+
+                if let Ok(_permit) = Arc::clone(&dispatcher.semaphore).acquire_owned().await {
+                    let _ = dispatcher
+                        .bot
+                        .handle_message_with_context(
+                            &msg.sender,
+                            &msg.text,
+                            dispatcher.transport.as_ref(),
+                            None,
+                            None,
+                            DispatchContext::Live,
+                        )
+                        .await;
+                    if let Some(ref msg_id) = msg.message_id
+                        && let Err(err) = dispatcher.storage.mark_message_completed(msg_id).await
+                    {
+                        tracing::error!(
+                            message_id = %msg_id,
+                            error = %err,
+                            "Failed to mark webhook message completed in SQLite"
+                        );
+                    }
+                }
+
+                if dispatcher.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    dispatcher.drained.notify_waiters();
+                }
+            }
+        });
+    }
+
+    /// Resume any unfinished (`status = 'pending'`) messages persisted in SQLite before a restart.
+    pub async fn resume_pending(&self) -> usize {
+        match self.storage.load_pending_messages().await {
+            Ok(pending) => {
+                let count = pending.len();
+                if count > 0 {
+                    tracing::info!(
+                        pending_count = count,
+                        "Resuming unfinished webhook messages from SQLite"
+                    );
+                }
+                for msg in pending {
+                    self.dispatch(Some(msg.message_id), msg.sender, msg.text);
+                }
+                count
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to load pending webhook messages on startup");
+                0
+            }
+        }
+    }
+
+    /// Wait until all tracked webhook workers complete, or until `timeout` elapses.
+    pub async fn drain(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.drained.notified();
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.in_flight.load(Ordering::SeqCst) == 0;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub bot: Arc<BotEngine>,
     pub catalog: Arc<CatalogStore>,
     pub storage: StateStore,
-    pub transport: Arc<dyn WhatsAppTransport>,
+    pub transport_kind: TransportKind,
+    pub dispatcher: WebhookDispatcher,
     pub simulator_limiter: KeyedLimiter,
     pub simulator_global_limiter: KeyedLimiter,
-    pub webhook_semaphore: Arc<Semaphore>,
     pub started_at: Instant,
 }
 
@@ -71,7 +234,7 @@ pub fn build_router(state: AppState) -> Router {
     router
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
-                // Log ONLY method and path (never query string or auth/signature headers!).
+                // Log ONLY method and path (never query string or auth/signature headers).
                 tracing::info_span!(
                     "http_request",
                     method = %request.method(),
@@ -137,21 +300,37 @@ struct HealthResponse {
     status: &'static str,
     version: &'static str,
     mode: &'static str,
+    transport: &'static str,
     catalog_mode: &'static str,
     uptime_secs: u64,
     catalog: CatalogHealth,
 }
 
-async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+async fn health_handler(State(state): State<AppState>) -> Response {
     let catalog = state.catalog.health_snapshot().await;
-    Json(HealthResponse {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-        mode: state.config.run_mode.as_str(),
-        catalog_mode: state.bot.default_reply_mode().as_str(),
-        uptime_secs: state.started_at.elapsed().as_secs(),
-        catalog,
-    })
+    let degraded = state.config.run_mode == RunMode::Production
+        && state.transport_kind == TransportKind::DryRun
+        && !state.config.allow_dry_run_transport;
+
+    let status_code = if degraded {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+
+    (
+        status_code,
+        Json(HealthResponse {
+            status: if degraded { "degraded" } else { "ok" },
+            version: env!("CARGO_PKG_VERSION"),
+            mode: state.config.run_mode.as_str(),
+            transport: state.transport_kind.as_str(),
+            catalog_mode: state.bot.default_reply_mode().as_str(),
+            uptime_secs: state.started_at.elapsed().as_secs(),
+            catalog,
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -310,7 +489,7 @@ async fn receive_webhook_handler(
         if let Some(ref msg_id) = msg.id {
             match state
                 .storage
-                .claim_message_id(msg_id, MESSAGE_DEDUP_TTL_SECS)
+                .enqueue_webhook_message(msg_id, &msg.from, &msg.text, MESSAGE_DEDUP_TTL_SECS)
                 .await
             {
                 Ok(true) => {}
@@ -319,25 +498,19 @@ async fn receive_webhook_handler(
                     continue;
                 }
                 Err(err) => {
-                    tracing::error!(error = %err, "Dedup storage error; proceeding with message");
+                    tracing::error!(
+                        error = %err,
+                        "Failed to persist pending webhook message; asking Meta to retry"
+                    );
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
             }
         }
 
-        let bot = Arc::clone(&state.bot);
-        let transport = Arc::clone(&state.transport);
-        let sem = Arc::clone(&state.webhook_semaphore);
-        tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return;
-            };
-            let _ = bot
-                .handle_message(&msg.from, &msg.text, transport.as_ref(), None, None)
-                .await;
-        });
+        state.dispatcher.dispatch(msg.id, msg.from, msg.text);
     }
 
-    // Acknowledge Meta immediately (<5ms) after signature verification & enqueueing.
+    // Acknowledge Meta immediately (<5ms) after durable SQLite enqueue and worker handoff.
     StatusCode::OK.into_response()
 }
 
@@ -416,11 +589,14 @@ async fn catalog_preview_handler(State(state): State<AppState>) -> Response {
             })
             .into_response()
         }
-        Err(err) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to load catalog for simulator preview");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "Catalog is temporarily unavailable. Please try again." })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -527,18 +703,21 @@ async fn simulate_handler(
     let mem_transport = MemoryTransport::new();
     let outcome = state
         .bot
-        .handle_message(
+        .handle_message_with_context(
             &sender_key,
             &req.message,
             &mem_transport,
             mode_override,
             parsed_custom_catalog.as_deref(),
+            DispatchContext::Simulated,
         )
         .await;
 
+    // Defense in depth: return ONLY replies addressed to this simulated caller.
     let replies = mem_transport
         .take_replies()
         .into_iter()
+        .filter(|reply| reply.recipient() == sender_key)
         .map(|reply| {
             let meta_wire_json = reply.to_meta_json();
             SimulatedReplyView {

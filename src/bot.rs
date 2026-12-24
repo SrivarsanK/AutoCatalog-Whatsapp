@@ -7,7 +7,18 @@ use crate::storage::StateStore;
 use crate::whatsapp::{AdminNotifier, OutboundReply, ReplyMode, WhatsAppTransport};
 
 const MAX_QUERY_CHARS: usize = 100;
+const MAX_META_IMAGE_CAPTION_CHARS: usize = 1024;
+const MAX_META_TEXT_BODY_CHARS: usize = 4096;
+const MAX_CARD_DESCRIPTION_CHARS: usize = 280;
 const GREETINGS: &[&str] = &["hi", "hello", "hey", "start", "menu", "catalog"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchContext {
+    /// Live WhatsApp webhook message: may trigger rate-limited admin alerts.
+    Live,
+    /// Interactive web simulator message: isolated from live admin alert state & recipients.
+    Simulated,
+}
 
 #[derive(Debug, Clone)]
 pub struct BotOutcome {
@@ -63,6 +74,26 @@ impl BotEngine {
         mode_override: Option<ReplyMode>,
         catalog_override: Option<&[Product]>,
     ) -> BotOutcome {
+        self.handle_message_with_context(
+            sender,
+            raw_text,
+            transport,
+            mode_override,
+            catalog_override,
+            DispatchContext::Live,
+        )
+        .await
+    }
+
+    pub async fn handle_message_with_context(
+        &self,
+        sender: &str,
+        raw_text: &str,
+        transport: &dyn WhatsAppTransport,
+        mode_override: Option<ReplyMode>,
+        catalog_override: Option<&[Product]>,
+        context: DispatchContext,
+    ) -> BotOutcome {
         let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode.clone());
 
         if !self.sender_limiter.check(sender) {
@@ -90,17 +121,39 @@ impl BotEngine {
             .take(MAX_QUERY_CHARS)
             .collect();
 
+        let current_lang = match self.storage.get_user_language(sender).await {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to load user language preference");
+                Lang::En
+            }
+        };
+
         // 1. Language switch command (english / hindi / हिंदी / tamil / தமிழ்)
         if let Some(new_lang) = Lang::from_switch_command(&normalized) {
             if let Err(err) = self.storage.set_user_language(sender, new_lang).await {
-                tracing::error!(error = %err, "Failed to persist user language preference");
+                let msg = err.to_string();
+                tracing::error!(error = %msg, "Failed to persist user language preference");
+                self.notify_admin_if_live(context, "StorageError", &msg, transport)
+                    .await;
+                self.send_localized_error(sender, current_lang, transport)
+                    .await;
+                return BotOutcome {
+                    language: current_lang,
+                    reply_mode,
+                    rate_limited: false,
+                    matched_count: 0,
+                    catalog_count: catalog_override.map_or(0, <[Product]>::len),
+                    error: Some(msg),
+                };
             }
+
             let reply = OutboundReply::Text {
                 to: sender.to_owned(),
                 body: new_lang.lang_changed().to_owned(),
             };
             let error = self
-                .send_or_fallback(sender, new_lang, &reply, transport)
+                .send_or_fallback(sender, new_lang, &reply, transport, context)
                 .await;
             return BotOutcome {
                 language: new_lang,
@@ -112,13 +165,7 @@ impl BotEngine {
             };
         }
 
-        let lang = match self.storage.get_user_language(sender).await {
-            Ok(l) => l,
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to load user language preference");
-                Lang::En
-            }
-        };
+        let lang = current_lang;
 
         // 2. Greetings or empty text -> localized welcome message
         if normalized.is_empty() || GREETINGS.contains(&normalized.as_str()) {
@@ -126,7 +173,9 @@ impl BotEngine {
                 to: sender.to_owned(),
                 body: lang.welcome().to_owned(),
             };
-            let error = self.send_or_fallback(sender, lang, &reply, transport).await;
+            let error = self
+                .send_or_fallback(sender, lang, &reply, transport, context)
+                .await;
             return BotOutcome {
                 language: lang,
                 reply_mode,
@@ -144,16 +193,22 @@ impl BotEngine {
             match self.catalog.fetch_catalog().await {
                 Ok(outcome) => {
                     if let Some(fetch_err) = outcome.fetch_error {
-                        self.admin
-                            .notify("SheetsFetchError", &fetch_err, transport)
-                            .await;
+                        self.notify_admin_if_live(
+                            context,
+                            "SheetsFetchError",
+                            &fetch_err,
+                            transport,
+                        )
+                        .await;
                     }
                     outcome.products
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    self.admin.notify("SheetsFetchError", &msg, transport).await;
-                    self.admin.notify("HandlerError", &msg, transport).await;
+                    self.notify_admin_if_live(context, "SheetsFetchError", &msg, transport)
+                        .await;
+                    self.notify_admin_if_live(context, "HandlerError", &msg, transport)
+                        .await;
                     self.send_localized_error(sender, lang, transport).await;
                     return BotOutcome {
                         language: lang,
@@ -172,7 +227,9 @@ impl BotEngine {
         let matched_count = results.len();
 
         let reply = build_catalog_reply(sender, &normalized, &results, lang, &reply_mode);
-        let error = self.send_or_fallback(sender, lang, &reply, transport).await;
+        let error = self
+            .send_or_fallback(sender, lang, &reply, transport, context)
+            .await;
 
         BotOutcome {
             language: lang,
@@ -184,17 +241,31 @@ impl BotEngine {
         }
     }
 
+    async fn notify_admin_if_live(
+        &self,
+        context: DispatchContext,
+        error_type: &str,
+        detail: &str,
+        transport: &dyn WhatsAppTransport,
+    ) {
+        if context == DispatchContext::Live {
+            self.admin.notify(error_type, detail, transport).await;
+        }
+    }
+
     async fn send_or_fallback(
         &self,
         sender: &str,
         lang: Lang,
         reply: &OutboundReply,
         transport: &dyn WhatsAppTransport,
+        context: DispatchContext,
     ) -> Option<String> {
         if let Err(err) = transport.send(reply).await {
             let msg = err.to_string();
             tracing::error!(error = %msg, "Failed to send WhatsApp reply");
-            self.admin.notify("HandlerError", &msg, transport).await;
+            self.notify_admin_if_live(context, "HandlerError", &msg, transport)
+                .await;
             self.send_localized_error(sender, lang, transport).await;
             return Some(msg);
         }
@@ -209,7 +280,10 @@ impl BotEngine {
     ) {
         let fallback = OutboundReply::Text {
             to: sender.to_owned(),
-            body: lang.temporary_error(self.support_contact.as_deref()),
+            body: truncate_chars(
+                &lang.temporary_error(self.support_contact.as_deref()),
+                MAX_META_TEXT_BODY_CHARS,
+            ),
         };
         if let Err(err) = transport.send(&fallback).await {
             tracing::error!(error = %err, "Failed to deliver localized fallback error message");
@@ -227,7 +301,7 @@ fn build_catalog_reply(
     match results {
         [] => OutboundReply::Text {
             to: sender.to_owned(),
-            body: lang.no_results(normalized_query),
+            body: truncate_chars(&lang.no_results(normalized_query), MAX_META_TEXT_BODY_CHARS),
         },
         [single] => match mode {
             ReplyMode::NativeMeta { catalog_id } => OutboundReply::SingleProduct {
@@ -242,12 +316,12 @@ fn build_catalog_reply(
                     OutboundReply::ImageCard {
                         to: sender.to_owned(),
                         image_url: image_url.clone(),
-                        caption: card,
+                        caption: truncate_chars(&card, MAX_META_IMAGE_CAPTION_CHARS),
                     }
                 } else {
                     OutboundReply::Text {
                         to: sender.to_owned(),
-                        body: card,
+                        body: truncate_chars(&card, MAX_META_TEXT_BODY_CHARS),
                     }
                 }
             }
@@ -269,7 +343,10 @@ fn build_catalog_reply(
                 },
                 ReplyMode::TextCard => OutboundReply::Text {
                     to: sender.to_owned(),
-                    body: format_product_list_card(&header, many, lang),
+                    body: truncate_chars(
+                        &format_product_list_card(&header, many, lang),
+                        MAX_META_TEXT_BODY_CHARS,
+                    ),
                 },
             }
         }
@@ -303,7 +380,10 @@ pub fn format_single_product_card(product: &Product, lang: Lang) -> String {
         lines.push(product.category.clone());
     }
     if !product.description.is_empty() {
-        lines.push(product.description.clone());
+        lines.push(truncate_chars(
+            &product.description,
+            MAX_CARD_DESCRIPTION_CHARS,
+        ));
     }
     if let Some(ref upi) = product.upi_link {
         lines.push(format!("{}: {upi}", lang.pay_upi_label()));
@@ -330,11 +410,25 @@ pub fn format_product_list_card(header: &str, products: &[Product], lang: Lang) 
         }
         lines.push(entry);
         if !product.description.is_empty() {
-            lines.push(format!("   {}", product.description));
+            lines.push(format!(
+                "   {}",
+                truncate_chars(&product.description, MAX_CARD_DESCRIPTION_CHARS)
+            ));
         }
     }
 
     lines.push(String::new());
     lines.push(lang.card_list_footer().to_owned());
     lines.join("\n")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let prefix: String = text.chars().take(max_chars - 3).collect();
+    format!("{prefix}...")
 }
