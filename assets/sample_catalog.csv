@@ -1,0 +1,13 @@
+sku,name,category,description,keywords,price,currency,stock,image_url,upi_link
+SKU-101,Jaipur Cotton Kurti,Apparel,Breathable block-print cotton kurti for daily wear,kurti kurta ethnic cotton women dress,449,INR,18,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=449&cu=INR
+SKU-102,Festive Silk Kurti,Apparel,Embroidered festive silk blend kurti with dupatta,kurti silk ethnic festive party wear,899,INR,7,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=899&cu=INR
+SKU-103,Classic Blue Linen Shirt,Apparel,Tailored full-sleeve linen casual shirt,shirt blue linen men casual office,699,INR,14,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=699&cu=INR
+SKU-104,Crisp White Cotton Shirt,Apparel,Soft combed cotton shirt for work and daily wear,shirt white cotton men formal casual,549,INR,22,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=549&cu=INR
+SKU-105,Kanchipuram Cotton Saree,Apparel,Handloom cotton saree with temple zari border,saree sari cotton traditional tamil festive,1250,INR,5,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=1250&cu=INR
+SKU-106,India Gate Basmati Rice 5kg,Groceries,Aged long-grain basmati rice for biryani and pulao,rice basmati chawal arisi grocery kirana 5kg,620,INR,30,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=620&cu=INR
+SKU-107,Cold-Pressed Groundnut Oil 1L,Groceries,Unrefined wood-pressed peanut cooking oil,oil groundnut peanut cooking kirana grocery,295,INR,25,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=295&cu=INR
+SKU-108,Malabar Filter Coffee Powder 500g,Groceries,80-20 Arabica chicory South Indian filter coffee roast,coffee filter kaapi south indian beverage grocery,340,INR,16,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=340&cu=INR
+SKU-109,Guntur Red Chilli Powder 250g,Spices,Sun-dried single-origin spicy Guntur mirchi powder,masala spice chilli mirchi milagai kirana,135,INR,40,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=135&cu=INR
+SKU-110,Daily Runner Sports Shoes,Footwear,Lightweight mesh jogging and walking shoes,shoes sneakers running sports footwear,1199,INR,9,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=1199&cu=INR
+SKU-111,Handcrafted Kolhapuri Chappal,Footwear,Genuine leather flat sandals crafted in Kolhapur,chappal sandals footwear ethnic leather,480,INR,0,,
+SKU-112,Brass Pooja Diya Set,Home,Traditional heavy brass oil lamps pack of 2,diya lamp brass pooja vilakku home decor,320,INR,12,,upi://pay?pa=demo-store@upi&pn=AutoCatalog+Demo&am=320&cu=INR

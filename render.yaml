@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: autocatalog-whatsapp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: SIMULATOR_ONLY
+        value: "true"
+      - key: SIMULATOR_ENABLED
+        value: "true"
+      - key: META_API_VERSION
+        value: "v22.0"
+      - key: SHOP_NAME
+        value: "AutoCatalog Demo Store"
+      - key: DB_PATH
+        value: "/tmp/autocatalog.db"
+      # Render routes public traffic through Cloudflare + Render's internal reverse proxy
+      # (two proxy hops), where Cloudflare overwrites True-Client-IP at the edge with the
+      # visitor's real IP while X-Forwarded-For ends in a proxy IP.
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: CLIENT_IP_HEADER
+        value: "true-client-ip"
+      - key: LOG_FORMAT
+        value: "json"
+      # This free Blueprint is DEMO-ONLY (ephemeral /tmp storage resets on restart).
+      # For live Meta WhatsApp traffic, switch to a disk-capable plan, attach a Render
+      # Persistent Disk (e.g. /var/data), set DB_PATH=/var/data/autocatalog.db, set
+      # SIMULATOR_ONLY=false, and configure APP_SECRET, VERIFY_TOKEN, WA_TOKEN,
+      # PHONE_ID, and SHEET_CSV_URL.
