@@ -2126,8 +2126,8 @@ async fn transient_delivery_outage_retains_pending_payload_and_recovers_in_fifo_
         .with_recovery_retry_base(Duration::from_millis(25))
         .with_max_delivery_attempts(4);
 
-    // 1. Send "tamil" during a transient Meta 503 outage -> primary + fallback both fail ->
-    //    row MUST stay pending in SQLite with payload intact and sender halted!
+    // 1. Send "tamil" then "hi" during a transient Meta 503 outage -> primary + fallback both fail ->
+    //    both rows MUST stay pending in SQLite with payloads intact and sender halted in FIFO order!
     assert!(
         dispatcher
             .enqueue_and_dispatch(
@@ -2142,16 +2142,28 @@ async fn transient_delivery_outage_retains_pending_payload_and_recovers_in_fifo_
     );
     assert!(dispatcher.drain(Duration::from_secs(3)).await);
     assert_eq!(dispatcher.halted_sender_count(), 1);
-    assert_eq!(storage.count_pending_messages().await.unwrap(), 1);
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.outage.2".to_owned()),
+                "phone_outage",
+                "919777888999".to_owned(),
+                "hi".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 2);
     assert_eq!(storage.count_failed_messages().await.unwrap(), 0);
 
-    // 2. End outage -> automatic durable retry delivers "tamil" without losing it!
+    // 2. End outage -> automatic durable retry delivers "tamil" FIRST, then "hi" (in Tamil) SECOND!
     outage.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if dispatcher.halted_sender_count() == 0
             && storage.count_pending_messages().await.unwrap() == 0
-            && transport.delivered.lock().expect("d").len() == 1
+            && transport.delivered.lock().expect("d").len() == 2
         {
             break;
         }
@@ -2161,10 +2173,14 @@ async fn transient_delivery_outage_retains_pending_payload_and_recovers_in_fifo_
     assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
     assert_eq!(storage.count_failed_messages().await.unwrap(), 0);
     let replies = transport.delivered.lock().expect("d").clone();
-    assert_eq!(replies.len(), 1);
+    assert_eq!(replies.len(), 2);
     assert!(matches!(
         &replies[0],
         OutboundReply::Text { body, .. } if body.contains("தமிழுக்கு")
+    ));
+    assert!(matches!(
+        &replies[1],
+        OutboundReply::Text { body, .. } if body.contains("பட்டியலுக்கு வருக")
     ));
 
     dispatcher.shutdown_recovery();

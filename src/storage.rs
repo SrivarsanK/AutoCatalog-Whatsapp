@@ -12,7 +12,13 @@ use crate::i18n::Lang;
 const PRUNE_EVERY_N_CLAIMS: u64 = 64;
 const DEFAULT_MAX_PENDING_INBOX: usize = 1_000;
 const DEFAULT_MAX_PENDING_PER_SENDER: usize = 32;
-const MAX_STORED_MESSAGE_CHARS: usize = 256;
+pub const MAX_STORED_MESSAGE_CHARS: usize = 256;
+
+/// Canonicalize and bound an incoming message body once so live dispatch and durable SQLite
+/// recovery always observe the exact same command (preventing leading-whitespace truncation drift).
+pub fn normalize_stored_message_body(body: &str) -> String {
+    body.trim().chars().take(MAX_STORED_MESSAGE_CHARS).collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWebhookMessage {
@@ -206,7 +212,7 @@ impl StateStore {
         let msg_id = message_id.to_owned();
         let phone_id_owned = phone_id.to_owned();
         let sender_owned = sender.to_owned();
-        let body_owned: String = body.chars().take(MAX_STORED_MESSAGE_CHARS).collect();
+        let body_owned = normalize_stored_message_body(body);
         let max_pending = self.max_pending_messages;
         let max_per_sender = self.max_pending_per_sender;
         let now = unix_now_secs();
@@ -282,39 +288,42 @@ impl StateStore {
         let cap = max_attempts.max(1);
         let now = unix_now_secs();
         tokio::task::spawn_blocking(move || {
-            let guard = conn
+            let mut guard = conn
                 .lock()
                 .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
-            guard.execute(
+            let tx = guard.transaction()?;
+            tx.execute(
                 "UPDATE processed_messages
                  SET attempts = attempts + 1
                  WHERE message_id = ?1 AND status = 'pending'",
                 params![msg_id],
             )?;
-            let attempts: Option<i64> = guard
+            let attempts: Option<i64> = tx
                 .query_row(
                     "SELECT attempts FROM processed_messages WHERE message_id = ?1 AND status = 'pending'",
                     params![msg_id],
                     |row| row.get(0),
                 )
                 .optional()?;
-            match attempts {
+            let result = match attempts {
                 Some(n) => {
                     let count = u32::try_from(n).unwrap_or(u32::MAX);
                     if count < cap {
-                        Ok(Some(count))
+                        Some(count)
                     } else {
-                        guard.execute(
+                        tx.execute(
                             "UPDATE processed_messages
                              SET status = 'failed', sender = '', body = '', completed_at = ?2
                              WHERE message_id = ?1",
                             params![msg_id, now],
                         )?;
-                        Ok(None)
+                        None
                     }
                 }
-                None => Ok(None),
-            }
+                None => None,
+            };
+            tx.commit()?;
+            Ok(result)
         })
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
@@ -482,16 +491,18 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
-    /// Load unfinished (`status = 'pending'`) webhook messages for a single sender owned by
-    /// `phone_id` in exact insertion (`rowid ASC`) order for in-process halted-sender recovery.
-    pub async fn load_pending_messages_for_sender(
+    /// Load up to `limit` unfinished (`status = 'pending'`) webhook messages for a single sender
+    /// owned by `phone_id` in exact insertion (`rowid ASC`) order for bounded halted-sender recovery.
+    pub async fn load_pending_messages_for_sender_limit(
         &self,
         phone_id: &str,
         sender: &str,
+        limit: usize,
     ) -> Result<Vec<PendingWebhookMessage>, StorageError> {
         let conn = Arc::clone(&self.conn);
         let owner_phone_id = phone_id.to_owned();
         let sender_owned = sender.to_owned();
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
         tokio::task::spawn_blocking(move || {
             let guard = conn
                 .lock()
@@ -500,10 +511,11 @@ impl StateStore {
                 "SELECT message_id, sender, body
                  FROM processed_messages
                  WHERE status = 'pending' AND phone_id = ?1 AND sender = ?2
-                 ORDER BY rowid ASC",
+                 ORDER BY rowid ASC
+                 LIMIT ?3",
             )?;
             let rows = stmt
-                .query_map(params![owner_phone_id, sender_owned], |row| {
+                .query_map(params![owner_phone_id, sender_owned, limit_i64], |row| {
                     Ok(PendingWebhookMessage {
                         message_id: row.get(0)?,
                         sender: row.get(1)?,
@@ -515,6 +527,17 @@ impl StateStore {
         })
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Load unfinished (`status = 'pending'`) webhook messages for a single sender owned by
+    /// `phone_id` in exact insertion (`rowid ASC`) order.
+    pub async fn load_pending_messages_for_sender(
+        &self,
+        phone_id: &str,
+        sender: &str,
+    ) -> Result<Vec<PendingWebhookMessage>, StorageError> {
+        self.load_pending_messages_for_sender_limit(phone_id, sender, usize::MAX)
+            .await
     }
 
     /// Count all pending rows across any phone_id (used for health reporting and dry-run warnings).
@@ -682,5 +705,69 @@ mod tests {
         assert_eq!(store.get_user_language("fresh_c").await.unwrap(), Lang::Ta);
         assert_eq!(store.get_user_language("old_b").await.unwrap(), Lang::Ta);
         assert_eq!(store.get_user_language("old_a").await.unwrap(), Lang::En);
+    }
+
+    #[tokio::test]
+    async fn record_retryable_failure_rolls_back_attempt_increment_on_terminal_update_error() {
+        let tmp = tempfile::NamedTempFile::new().expect("temp db");
+        let path = tmp.path().to_string_lossy().to_string();
+        let store = StateStore::open(&path).expect("open sqlite");
+
+        assert!(
+            store
+                .enqueue_webhook_message("wamid.tx.1", "phone_tx", "919123456789", "hi", 86_400)
+                .await
+                .unwrap()
+        );
+        // Advance to attempts = 4 (one below max_attempts = 5).
+        for expected in 1..=4 {
+            assert_eq!(
+                store
+                    .record_retryable_failure("wamid.tx.1", 5)
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+
+        // Reject only the terminal status='failed' update; the transaction MUST roll back attempts=5 back to 4!
+        let control = Connection::open(&path).expect("control conn");
+        control
+            .execute_batch(
+                "CREATE TRIGGER fail_terminal BEFORE UPDATE OF status ON processed_messages
+                 WHEN NEW.status = 'failed'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated terminal finalization error');
+                 END;",
+            )
+            .expect("create trigger");
+
+        let err = store
+            .record_retryable_failure("wamid.tx.1", 5)
+            .await
+            .expect_err("terminal failure must propagate error");
+        assert!(
+            err.to_string()
+                .contains("simulated terminal finalization error")
+        );
+
+        let (status, attempts): (String, i64) = control
+            .query_row(
+                "SELECT status, attempts FROM processed_messages WHERE message_id = 'wamid.tx.1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read row");
+        assert_eq!(status, "pending");
+        assert_eq!(
+            attempts, 4,
+            "failed terminal update must roll back attempt increment atomically"
+        );
+    }
+
+    #[test]
+    fn normalize_stored_message_body_trims_leading_spaces_before_clamping() {
+        let padded = format!("{}tamil", " ".repeat(300));
+        assert_eq!(normalize_stored_message_body(&padded), "tamil");
     }
 }
