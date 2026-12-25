@@ -1119,12 +1119,18 @@ impl StateStore {
 
 /// Enforce strict round-trip size agreement across Studio CRUD, Sheet CSV export, Studio CSV
 /// import, and Google Sheet sync: every stored managed catalog must serialize within
-/// `MAX_SHEET_CSV_BYTES` (2 MiB) so an exported catalog can always be restored in one operation.
+/// `MAX_SHEET_CSV_BYTES` (2 MiB) AND its JSON-escaped import representation (including 6-byte
+/// `\u00XX` control-character escapes) plus envelope must fit inside `MAX_CSV_IMPORT_BODY_BYTES`,
+/// guaranteeing that any exported catalog can always be restored in a single operation.
 fn validate_snapshot_export_size(items: &[Product]) -> Result<(), StorageError> {
     let csv = crate::catalog::export_sheet_csv(items).map_err(|e| {
         StorageError::Worker(format!("catalog CSV serialization check failed: {e}"))
     })?;
-    if csv.len() > crate::catalog::MAX_SHEET_CSV_BYTES {
+    let json_import_bytes = crate::catalog::json_encoded_string_bytes(&csv)
+        .saturating_add(crate::catalog::MAX_CSV_IMPORT_JSON_ENVELOPE_BYTES);
+    if csv.len() > crate::catalog::MAX_SHEET_CSV_BYTES
+        || json_import_bytes > crate::catalog::MAX_CSV_IMPORT_BODY_BYTES
+    {
         return Err(StorageError::CatalogSizeExceeded(
             crate::catalog::MAX_SHEET_CSV_BYTES,
         ));

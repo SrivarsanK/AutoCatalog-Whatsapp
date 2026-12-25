@@ -14,9 +14,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ai::{AiAssistant, AiTestOutcome, VerifiedProductSummary};
 use crate::catalog::{
-    CatalogError, MAX_CATALOG_ITEMS, MAX_SHEET_CSV_BYTES, Product, ProductInput,
-    export_meta_commerce_csv, export_sheet_csv, fetch_sheet_csv_safe, parse_catalog_csv,
-    validate_product_input,
+    CatalogError, MAX_CATALOG_ITEMS, MAX_CSV_IMPORT_BODY_BYTES, MAX_SHEET_CSV_BYTES, Product,
+    ProductInput, export_meta_commerce_csv, export_sheet_csv, fetch_sheet_csv_safe,
+    parse_catalog_csv, validate_product_input,
 };
 use crate::config::{Config, RunMode};
 use crate::http::{AppState, extract_client_ip, verify_token_constant_time};
@@ -30,9 +30,6 @@ use crate::whatsapp::{TransportKind, verify_and_test_send_whatsapp};
 
 const MAX_SETTINGS_BODY_BYTES: usize = 32 * 1024;
 const MAX_PRODUCT_BODY_BYTES: usize = 64 * 1024;
-// Allow 2x JSON-escaping headroom + envelope over MAX_SHEET_CSV_BYTES (2 MiB) so any valid
-// exported managed catalog CSV (<= 2 MiB) can always be restored in one Studio import call.
-const MAX_CSV_IMPORT_BODY_BYTES: usize = MAX_SHEET_CSV_BYTES * 2 + 64 * 1024;
 
 /// Shared runtime services for the Merchant Studio (WhatsApp Setup, Catalog CRUD, AI Assistant).
 pub struct StudioRuntime {
@@ -232,6 +229,16 @@ pub(crate) fn is_studio_admin_authorized(
         state.studio.auth_fail_limiter.record_failure(&client_ip);
         false
     }
+}
+
+/// Enforce the Studio read administrative boundary for shared catalog/simulator routes when
+/// Studio is enabled in `RunMode::Production` so managed inventory is never exposed anonymously.
+pub(crate) fn authorize_studio_read(
+    state: &AppState,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    authorize_studio(state, extensions, headers, false, RateBucket::Standard)
 }
 
 /// Enforce the administrative boundary for Studio endpoints:
@@ -1010,6 +1017,8 @@ async fn delete_catalog_item_handler(
 struct SyncSheetRequest {
     #[serde(default)]
     sheet_csv_url: Option<String>,
+    #[serde(default)]
+    allow_empty: bool,
 }
 
 async fn sync_sheet_handler(
@@ -1054,27 +1063,32 @@ async fn sync_sheet_handler(
         }
     };
 
-    let products =
-        match fetch_sheet_csv_safe(&target_url, state.config.allow_insecure_sheet_url).await {
-            Ok(items) => items,
-            Err(err @ (CatalogError::UnsafeUrl(_) | CatalogError::Validation(_))) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": err.to_string() })),
-                )
-                    .into_response();
-            }
-            Err(err @ CatalogError::Parse(_)) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": err.to_string() })),
-                )
-                    .into_response();
-            }
-            Err(CatalogError::Fetch(msg)) => {
-                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response();
-            }
-        };
+    let products = match fetch_sheet_csv_safe(
+        &target_url,
+        state.config.allow_insecure_sheet_url,
+        req.allow_empty,
+    )
+    .await
+    {
+        Ok(items) => items,
+        Err(err @ (CatalogError::UnsafeUrl(_) | CatalogError::Validation(_))) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+        Err(err @ CatalogError::Parse(_)) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+        Err(CatalogError::Fetch(msg)) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response();
+        }
+    };
 
     let normalized_products = normalize_imported_skus(products, &[]);
     // Detach SQLite commit + metadata + cache publication together so an HTTP client disconnect
@@ -1159,6 +1173,8 @@ struct ImportCsvRequest {
     csv: String,
     #[serde(default = "default_import_mode")]
     mode: String,
+    #[serde(default)]
+    allow_empty: bool,
 }
 
 fn default_import_mode() -> String {
@@ -1198,10 +1214,14 @@ async fn import_csv_handler(
                 .into_response();
         }
     };
-    if parsed.is_empty() {
+    let mode = req.mode.trim().to_ascii_lowercase();
+    let is_upsert = mode == "upsert";
+    if parsed.is_empty() && (is_upsert || !req.allow_empty) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "CSV contained 0 valid product rows" })),
+            Json(json!({
+                "error": "CSV contained 0 valid product rows (pass allow_empty: true with mode 'replace' to intentionally clear the storefront)"
+            })),
         )
             .into_response();
     }
@@ -1215,8 +1235,6 @@ async fn import_csv_handler(
             .into_response();
     }
 
-    let mode = req.mode.trim().to_ascii_lowercase();
-    let is_upsert = mode == "upsert";
     let state_bg = state.clone();
     let result = match tokio::spawn(async move {
         let _mutation_guard = state_bg.studio.catalog_mutation_lock.lock().await;

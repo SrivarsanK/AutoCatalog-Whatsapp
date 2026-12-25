@@ -11,9 +11,33 @@ use crate::storage::StateStore;
 
 pub const MAX_WHATSAPP_LIST_ITEMS: usize = 10;
 pub const MAX_SHEET_CSV_BYTES: usize = 2 * 1024 * 1024;
+/// Generous safety bound for operator-configured inherited `SHEET_CSV_URL` env feeds so upgrading
+/// existing large pre-Studio Sheets does not break cold-start catalog loading while preventing OOM.
+pub const MAX_INHERITED_REMOTE_CSV_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum HTTP JSON request body size for `POST /api/catalog/import-csv` (2x `MAX_SHEET_CSV_BYTES`
+/// plus envelope headroom). Managed SQLite storage enforces that every exported catalog fits within
+/// BOTH `MAX_SHEET_CSV_BYTES` (for Sheet sync) AND `MAX_CSV_IMPORT_BODY_BYTES` when JSON-encoded
+/// (including 6-byte `\u00XX` control-character escapes), guaranteeing one-request restore.
+pub const MAX_CSV_IMPORT_BODY_BYTES: usize = MAX_SHEET_CSV_BYTES * 2 + 64 * 1024;
+pub const MAX_CSV_IMPORT_JSON_ENVELOPE_BYTES: usize = 1024;
 pub const MAX_CATALOG_ITEMS: usize = 2_000;
 const MAX_SHEET_REDIRECTS: usize = 3;
 pub const BUNDLED_SAMPLE_CSV: &str = include_str!("../assets/sample_catalog.csv");
+
+/// Exact UTF-8 byte length of `s` when serialized as a JSON string (including quotes),
+/// accounting for 2-byte escapes (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`) and 6-byte
+/// `\u00XX` escapes for remaining ASCII control characters (`0x00..=0x1F`).
+pub fn json_encoded_string_bytes(s: &str) -> usize {
+    let mut total = 2usize;
+    for &b in s.as_bytes() {
+        total += match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+    }
+    total
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Product {
@@ -281,7 +305,7 @@ impl CatalogStore {
                 // If a newer managed catalog snapshot was published while this older refresh was
                 // in flight, preserve that newer snapshot's healthy state and suppress the
                 // obsolete fetch error instead of marking the newer snapshot stale.
-                if guard.revision > revision_before && !guard.products.is_empty() {
+                if guard.revision > revision_before && guard.last_fetch.is_some() {
                     return Ok(CatalogFetchOutcome {
                         products: Arc::clone(&guard.products),
                         served_stale: guard.stale,
@@ -309,7 +333,7 @@ impl CatalogStore {
     }
 
     fn try_serve_from_cache(&self, guard: &CacheState) -> Option<CatalogFetchOutcome> {
-        if guard.products.is_empty() {
+        if guard.products.is_empty() && guard.revision == 0 {
             return None;
         }
         if let Some(last) = guard.last_fetch
@@ -393,7 +417,7 @@ async fn fetch_remote_csv(
         )));
     }
 
-    let body = read_bounded_text(response, MAX_SHEET_CSV_BYTES).await?;
+    let body = read_bounded_text(response, MAX_INHERITED_REMOTE_CSV_BYTES).await?;
     parse_catalog_csv(&body)
 }
 
@@ -424,6 +448,7 @@ async fn read_bounded_text(
 pub async fn fetch_sheet_csv_safe(
     raw_url: &str,
     allow_insecure: bool,
+    allow_empty: bool,
 ) -> Result<Vec<Product>, CatalogError> {
     let mut current_url = parse_and_check_sheet_url(raw_url, allow_insecure)?;
 
@@ -497,9 +522,10 @@ pub async fn fetch_sheet_csv_safe(
         }
 
         let items = parse_catalog_csv(&body)?;
-        if items.is_empty() {
+        if items.is_empty() && !allow_empty {
             return Err(CatalogError::Parse(
-                "CSV parsed successfully but contained 0 product rows".to_owned(),
+                "CSV parsed successfully but contained 0 product rows (pass allow_empty: true to intentionally clear the storefront)"
+                    .to_owned(),
             ));
         }
         if items.len() > MAX_CATALOG_ITEMS {

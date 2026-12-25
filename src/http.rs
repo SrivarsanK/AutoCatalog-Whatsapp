@@ -669,6 +669,43 @@ impl WebhookDispatcher {
         self.spawn_worker_loop(sender, rx);
     }
 
+    /// When a worker defers a message because live delivery paused or its owner switched, drain
+    /// ALL remaining queued items for that SAME owner back to SQLite alongside `current_msg_id`
+    /// while atomically handing any queued successor-owner items to a replacement bounded worker
+    /// under `sender_queues` lock. This prevents a later same-owner item already in the channel
+    /// from executing ahead of the deferred earlier row if the same owner is quickly resumed.
+    fn defer_same_owner_and_hand_off_other_owners(
+        &self,
+        sender: &str,
+        owner_phone_id: &str,
+        current_msg_id: String,
+        rx: &mut mpsc::Receiver<QueuedMessage>,
+    ) {
+        let mut same_owner_ids = vec![current_msg_id];
+        let mut other_owner_items: Vec<QueuedMessage> = Vec::new();
+        {
+            let mut queues = self
+                .sender_queues
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while let Ok(drained) = rx.try_recv() {
+                if drained.owner_phone_id != owner_phone_id {
+                    other_owner_items.push(drained);
+                } else {
+                    same_owner_ids.push(drained.message_id);
+                }
+            }
+            if other_owner_items.is_empty() {
+                queues.remove(sender);
+            } else {
+                self.install_claimed_worker(&mut queues, sender.to_owned(), other_owner_items);
+            }
+        }
+        let dropped = same_owner_ids.len();
+        self.release_active_messages(same_owner_ids);
+        self.finish_in_flight(dropped);
+    }
+
     fn spawn_worker_loop(&self, sender: String, mut rx: mpsc::Receiver<QueuedMessage>) {
         let dispatcher = self.clone();
         tokio::spawn(async move {
@@ -701,20 +738,24 @@ impl WebhookDispatcher {
                 };
 
                 // Pre-flight owner check: if live delivery paused or active business phone_id
-                // switched away from this message's owner, leave this single row durably pending
-                // and CONTINUE processing the queue so accepted rows for a new active owner are
-                // never discarded or stranded!
+                // switched away from this message's owner, drain all remaining queued items for
+                // this SAME owner back to SQLite (so rapid resume replays them in strict FIFO)
+                // while atomically transferring any queued successor-owner items to a new worker.
                 if let Err(err) = dispatcher.transport.check_owner_active(&msg.owner_phone_id)
                     && err.is_deferred_ownership()
                 {
                     tracing::warn!(
                         message_id = %msg.message_id,
                         owner_phone_id = %msg.owner_phone_id,
-                        "Live delivery paused or business phone_id changed; preserving pending row in SQLite for its owner"
+                        "Live delivery paused or business phone_id changed; preserving pending rows in SQLite in strict FIFO order"
                     );
-                    dispatcher.release_active_message(&msg.message_id);
-                    dispatcher.finish_in_flight(1);
-                    continue;
+                    dispatcher.defer_same_owner_and_hand_off_other_owners(
+                        &sender,
+                        &msg.owner_phone_id,
+                        msg.message_id,
+                        &mut rx,
+                    );
+                    break;
                 }
 
                 // Pace recovered messages from the completion time of the previous send (preserved
@@ -846,11 +887,16 @@ impl WebhookDispatcher {
                 }
 
                 if deferred_for_owner {
-                    // Release only this deferred message and continue draining the queue so
-                    // queued messages already accepted for a newly active owner are preserved.
-                    dispatcher.release_active_message(&msg.message_id);
-                    dispatcher.finish_in_flight(1);
-                    continue;
+                    // Preserve strict FIFO ordering for this owner across pause/resume by draining
+                    // any remaining same-owner items back to SQLite while atomically handing off
+                    // any queued successor-owner items to a replacement bounded worker.
+                    dispatcher.defer_same_owner_and_hand_off_other_owners(
+                        &sender,
+                        &msg.owner_phone_id,
+                        msg.message_id,
+                        &mut rx,
+                    );
+                    break;
                 }
 
                 if let Some(reason) = halt_reason {
@@ -2484,7 +2530,20 @@ struct CatalogPreviewResponse {
     items: Vec<Product>,
 }
 
-async fn catalog_preview_handler(State(state): State<AppState>) -> Response {
+async fn catalog_preview_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    // When Studio is enabled in Production mode, gate managed catalog reads behind the exact
+    // same ADMIN_DASHBOARD_TOKEN boundary as Studio management routes so anonymous callers cannot
+    // inspect merchant-managed SQLite inventory or shop settings.
+    if state.config.run_mode == crate::config::RunMode::Production
+        && let Err(resp) = crate::studio::authorize_studio_read(&state, &extensions, &headers)
+    {
+        return resp;
+    }
+
     let shop_name = state.studio.settings.whatsapp_snapshot().shop_name;
     match state.catalog.fetch_catalog().await {
         Ok(outcome) => {
@@ -2613,6 +2672,13 @@ async fn simulate_handler(
         },
         _ => None,
     };
+
+    if state.config.run_mode == crate::config::RunMode::Production
+        && parsed_custom_catalog.is_none()
+        && let Err(resp) = crate::studio::authorize_studio_read(&state, &extensions, &headers)
+    {
+        return resp;
+    }
 
     // Only Studio-authorized admins (valid ADMIN_DASHBOARD_TOKEN + same-origin CSRF check) may
     // trigger external Gemini API calls from the public simulator endpoint, and those calls share
@@ -2983,6 +3049,123 @@ mod tests {
         let r1 = serde_json::to_string(&replies[1]).expect("json r1");
         assert!(r0.contains("Welcome") || r0.contains("Catalog"));
         assert!(r1.contains("हिंदी"));
+        dispatcher.shutdown_recovery();
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_same_owner_preserves_fifo_order_of_queued_messages() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ToggleOwnerTransport {
+            active: AtomicBool,
+            replies: std::sync::Mutex<Vec<OutboundReply>>,
+        }
+        impl WhatsAppTransport for ToggleOwnerTransport {
+            fn send<'a>(
+                &'a self,
+                reply: &'a OutboundReply,
+            ) -> crate::whatsapp::BoxFuture<'a, Result<(), crate::whatsapp::TransportError>>
+            {
+                Box::pin(async move {
+                    if !self.active.load(Ordering::SeqCst) {
+                        return Err(crate::whatsapp::TransportError::LiveDeliveryPaused);
+                    }
+                    self.replies.lock().expect("replies").push(reply.clone());
+                    Ok(())
+                })
+            }
+
+            fn check_owner_active(
+                &self,
+                _owner_phone_id: &str,
+            ) -> Result<(), crate::whatsapp::TransportError> {
+                if self.active.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(crate::whatsapp::TransportError::LiveDeliveryPaused)
+                }
+            }
+        }
+
+        let storage = StateStore::open(":memory:").expect("sqlite");
+        let bot = Arc::new(BotEngine::new(
+            Arc::new(CatalogStore::bundled(300)),
+            storage.clone(),
+            Arc::new(AdminNotifier::new(None)),
+            KeyedLimiter::per_minute(60),
+            ReplyMode::TextCard,
+            None,
+        ));
+        let transport = Arc::new(ToggleOwnerTransport {
+            active: AtomicBool::new(false),
+            replies: std::sync::Mutex::new(Vec::new()),
+        });
+        let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport.clone(), 4);
+
+        assert!(
+            storage
+                .enqueue_webhook_message("wamid.fifo.1", "phone_same", "919666555444", "hi", 86_400)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .enqueue_webhook_message(
+                    "wamid.fifo.2",
+                    "phone_same",
+                    "919666555444",
+                    "hindi",
+                    86_400
+                )
+                .await
+                .unwrap()
+        );
+
+        // Queue [M1, M2] for the same owner while paused -> worker defers M1 AND drains M2 back
+        // to SQLite instead of leaving M2 in the channel to jump ahead upon immediate resume!
+        {
+            let mut queues = dispatcher.sender_queues.lock().expect("queues lock");
+            dispatcher.insert_and_spawn_worker(
+                &mut queues,
+                "919666555444".to_owned(),
+                vec![
+                    QueuedMessage {
+                        message_id: "wamid.fifo.1".to_owned(),
+                        owner_phone_id: "phone_same".to_owned(),
+                        sender: "919666555444".to_owned(),
+                        text: "hi".to_owned(),
+                        context: DispatchContext::Live,
+                    },
+                    QueuedMessage {
+                        message_id: "wamid.fifo.2".to_owned(),
+                        owner_phone_id: "phone_same".to_owned(),
+                        sender: "919666555444".to_owned(),
+                        text: "hindi".to_owned(),
+                        context: DispatchContext::Live,
+                    },
+                ],
+            );
+        }
+        assert!(dispatcher.drain(Duration::from_secs(2)).await);
+        assert_eq!(storage.count_pending_messages().await.unwrap(), 2);
+        assert_eq!(transport.replies.lock().expect("replies").len(), 0);
+
+        // Resume same owner and run recovery -> M1 MUST deliver strictly before M2!
+        transport.active.store(true, Ordering::SeqCst);
+        let resumed = dispatcher
+            .resume_pending("phone_same")
+            .await
+            .expect("resume ok");
+        assert_eq!(resumed, 2);
+        assert!(dispatcher.drain(Duration::from_secs(3)).await);
+        assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+
+        let sent = transport.replies.lock().expect("replies").clone();
+        assert_eq!(sent.len(), 2);
+        let s0 = serde_json::to_string(&sent[0]).expect("s0");
+        let s1 = serde_json::to_string(&sent[1]).expect("s1");
+        assert!(s0.contains("Welcome") || s0.contains("Catalog"));
+        assert!(s1.contains("हिंदी"));
         dispatcher.shutdown_recovery();
     }
 }

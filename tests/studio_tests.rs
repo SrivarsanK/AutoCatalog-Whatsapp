@@ -1977,6 +1977,7 @@ async fn pause_during_meta_retry_aborts_before_next_post() {
 
     let cfg = config_with(&[
         ("SIMULATOR_ONLY", "false"),
+        ("DB_PATH", ":memory:"),
         ("ALLOW_INSECURE_META_API_BASE", "true"),
         ("META_API_BASE", &meta_base),
         ("PHONE_ID", "100200300"),
@@ -2055,6 +2056,7 @@ async fn admin_notifier_rejects_aba_rotation_stale_generation() {
 
     let cfg = config_with(&[
         ("SIMULATOR_ONLY", "false"),
+        ("DB_PATH", ":memory:"),
         ("ALLOW_INSECURE_META_API_BASE", "true"),
         ("META_API_BASE", &meta_base),
         ("PHONE_ID", "111000"),
@@ -2113,6 +2115,7 @@ async fn admin_notifier_rejects_aba_rotation_stale_generation() {
 async fn catalog_2mib_export_size_enforced_across_crud_and_import() {
     let cfg = config_with(&[
         ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
         ("ADMIN_DASHBOARD_TOKEN", "size-admin-tok"),
     ]);
     let state = build_app_state(cfg).expect("state");
@@ -2280,6 +2283,235 @@ async fn catalog_2mib_export_size_enforced_across_crud_and_import() {
     assert_eq!(reimport_resp.status(), StatusCode::OK);
     let reimport_json = body_json(reimport_resp).await;
     assert_eq!(reimport_json["total_items"], 100);
+
+    // Control characters like U+0001 expand 6x in JSON (`\u0001`): two 500-row upserts whose
+    // combined CSV is ~1.03 MiB would exceed MAX_CSV_IMPORT_BODY_BYTES (~4.06 MiB) once wrapped
+    // in JSON, so the second upsert MUST be rejected at storage commit time!
+    let ctrl_desc = format!("a{}a", "\u{0001}".repeat(998));
+    let mut batch1 = String::from("sku,name,category,description,keywords,price,currency,stock\n");
+    for i in 0..500 {
+        batch1.push_str(&format!(
+            "CTRLA-{i:03},Item {i:03},Cat,{ctrl_desc},kw,100,INR,5\n"
+        ));
+    }
+    let b1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "size-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": batch1, "mode": "replace" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b1_resp.status(), StatusCode::OK);
+
+    let mut batch2 = String::from("sku,name,category,description,keywords,price,currency,stock\n");
+    for i in 0..500 {
+        batch2.push_str(&format!(
+            "CTRLB-{i:03},Item {i:03},Cat,{ctrl_desc},kw,100,INR,5\n"
+        ));
+    }
+    let b2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "size-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": batch2, "mode": "upsert" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        b2_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "upsert pushing JSON-escaped CSV export past MAX_CSV_IMPORT_BODY_BYTES must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn production_studio_gates_catalog_preview_and_simulate_behind_admin_token() {
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "false"),
+        ("SIMULATOR_ENABLED", "true"),
+        ("ALLOW_DRY_RUN_TRANSPORT", "true"),
+        ("APP_SECRET", "test-app-secret"),
+        ("VERIFY_TOKEN", "test-verify-token"),
+        ("ADMIN_DASHBOARD_TOKEN", "prod-preview-tok"),
+        ("DB_PATH", ":memory:"),
+    ]);
+    let app = build_router(build_app_state(cfg).expect("state"));
+
+    // Anonymous callers MUST NOT inspect managed catalog preview or simulate against managed inventory.
+    let unauth_cat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/catalog")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_cat.status(), StatusCode::UNAUTHORIZED);
+
+    let unauth_sim = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/simulate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "session_id": "anon", "message": "kurta" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_sim.status(), StatusCode::UNAUTHORIZED);
+
+    // Authorized admin succeeds on both endpoints.
+    let auth_cat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/catalog")
+                .header("x-admin-token", "prod-preview-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_cat.status(), StatusCode::OK);
+
+    let auth_sim = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/simulate")
+                .header("x-admin-token", "prod-preview-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "session_id": "admin", "message": "kurta" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_sim.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn intentional_empty_storefront_restore_requires_explicit_allow_empty() {
+    let empty_sheet_mock = Router::new().route(
+        "/empty.csv",
+        get(|| async {
+            "sku,name,category,description,keywords,price,currency,stock,image_url,upi_link,autocatalog_escaped_v1\n"
+        }),
+    );
+    let sheet_base = spawn_mock_server(empty_sheet_mock).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ALLOW_INSECURE_SHEET_URL", "true"),
+        ("ADMIN_DASHBOARD_TOKEN", "empty-admin-tok"),
+    ]);
+    let app = build_router(build_app_state(cfg).expect("state"));
+
+    let header_only_csv = "sku,name,category,description,keywords,price,currency,stock,image_url,upi_link,autocatalog_escaped_v1\n";
+
+    // Default import (allow_empty omitted/false) fails safe on 0 rows.
+    let reject_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "empty-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": header_only_csv, "mode": "replace" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reject_import.status(), StatusCode::BAD_REQUEST);
+
+    // Explicit allow_empty: true with mode: "replace" restores empty storefront cleanly.
+    let ok_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "empty-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": header_only_csv, "mode": "replace", "allow_empty": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_import.status(), StatusCode::OK);
+    let ok_import_json = body_json(ok_import).await;
+    assert_eq!(ok_import_json["total_items"], 0);
+
+    // Default sheet sync fails safe on header-only Sheet; allow_empty: true restores empty state.
+    let reject_sync = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/sync-sheet")
+                .header("x-admin-token", "empty-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "sheet_csv_url": format!("{sheet_base}/empty.csv") }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reject_sync.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let ok_sync = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/sync-sheet")
+                .header("x-admin-token", "empty-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "sheet_csv_url": format!("{sheet_base}/empty.csv"),
+                        "allow_empty": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_sync.status(), StatusCode::OK);
+    let ok_sync_json = body_json(ok_sync).await;
+    assert_eq!(ok_sync_json["total_items"], 0);
 }
 
 #[derive(Clone)]

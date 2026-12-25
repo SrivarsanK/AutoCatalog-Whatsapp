@@ -471,7 +471,11 @@
 
   async function loadSimulatorCatalogPreview() {
     try {
-      const res = await fetch("/api/catalog");
+      const res = await fetch("/api/catalog", { headers: apiHeaders(false) });
+      if (res.status === 401 || res.status === 403) {
+        els.catalogMeta.textContent = "Unlock Studio with Admin Dashboard Token to load catalog.";
+        return;
+      }
       if (!res.ok) {
         els.catalogMeta.textContent = `Catalog unavailable (HTTP ${res.status}).`;
         return;
@@ -1592,7 +1596,12 @@
     if (statusRes.ok && statusData.auth_required && !statusData.unlocked) {
       els.adminAuthBar.classList.remove("hidden");
       els.demoReadOnlyBar.classList.add("hidden");
-      await Promise.all([loadHealth(), loadSimulatorCatalogPreview()]);
+      if (statusData.run_mode === "production") {
+        els.catalogMeta.textContent = "Unlock Studio with Admin Dashboard Token to load catalog.";
+        await loadHealth();
+      } else {
+        await Promise.all([loadHealth(), loadSimulatorCatalogPreview()]);
+      }
     } else {
       els.adminAuthBar.classList.add("hidden");
       els.demoReadOnlyBar.classList.toggle("hidden", state.adminWritable);
