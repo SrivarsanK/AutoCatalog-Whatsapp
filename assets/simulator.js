@@ -1179,7 +1179,7 @@
           .replace(/\s*(?:\/-|rupees?|rs\.?|inr)\s*$/i, "")
           .replace(/,/g, "")
           .trim();
-        if (cleaned !== "" && /^\d+(?:\.\d+)?$/.test(cleaned)) {
+        if (cleaned !== "" && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(cleaned)) {
           const p = Number(cleaned);
           if (Number.isFinite(p) && p >= 0) price = p;
         }

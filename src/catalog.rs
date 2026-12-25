@@ -228,12 +228,13 @@ impl CatalogStore {
         // Single-flight lock prevents thundering herd on cache expiry.
         let _refresh_guard = self.refresh_lock.lock().await;
 
-        {
+        let revision_before = {
             let guard = self.cache.read().await;
             if let Some(outcome) = self.try_serve_from_cache(&guard) {
                 return Ok(outcome);
             }
-        }
+            guard.revision
+        };
 
         match self.load_from_source().await {
             Ok((products, source_label, loaded_revision)) => {
@@ -276,8 +277,18 @@ impl CatalogStore {
             }
             Err(err) => {
                 let err_msg = err.to_string();
-                tracing::error!(error = %err_msg, "Failed to fetch or parse catalog CSV");
                 let mut guard = self.cache.write().await;
+                // If a newer managed catalog snapshot was published while this older refresh was
+                // in flight, preserve that newer snapshot's healthy state and suppress the
+                // obsolete fetch error instead of marking the newer snapshot stale.
+                if guard.revision > revision_before && !guard.products.is_empty() {
+                    return Ok(CatalogFetchOutcome {
+                        products: Arc::clone(&guard.products),
+                        served_stale: guard.stale,
+                        fetch_error: None,
+                    });
+                }
+                tracing::error!(error = %err_msg, "Failed to fetch or parse catalog CSV");
                 guard.last_failed_refresh = Some(Instant::now());
                 guard.last_error = Some(err_msg.clone());
                 if !guard.products.is_empty() {
@@ -893,11 +904,33 @@ pub fn export_sheet_csv(products: &[Product]) -> Result<String, CatalogError> {
     String::from_utf8(bytes).map_err(|e| CatalogError::Parse(e.to_string()))
 }
 
-/// Neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) to mitigate CWE-1236.
+/// Neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) to mitigate CWE-1236
+/// using a bijective apostrophe-escaping rule: any cell whose leading run of zero or more `'`
+/// characters is followed by a formula trigger gets one additional leading `'`. Ordinary cells
+/// such as `'90s Tee` are untouched, while `+ABC` exports as `'+ABC` and `'+ABC` exports as
+/// `''+ABC`, so `decode_csv_formula_neutralization` restores exact original values on re-import.
 fn neutralize_csv_formula(cell: &str) -> String {
     let trimmed = cell.trim();
-    if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    if trimmed
+        .trim_start_matches('\'')
+        .starts_with(['=', '+', '-', '@', '\t', '\r'])
+    {
         format!("'{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Exact inverse of `neutralize_csv_formula`: strips one leading `'` ONLY when the remaining
+/// string after any further `'` characters begins with a spreadsheet formula trigger.
+fn decode_csv_formula_neutralization(cell: &str) -> String {
+    let trimmed = cell.trim();
+    if let Some(rest) = trimmed.strip_prefix('\'')
+        && rest
+            .trim_start_matches('\'')
+            .starts_with(['=', '+', '-', '@', '\t', '\r'])
+    {
+        rest.to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -957,18 +990,18 @@ pub fn parse_catalog_csv(raw_csv: &str) -> Result<Vec<Product>, CatalogError> {
     let mut products = Vec::new();
     for result in reader.records() {
         let record = result.map_err(|e| CatalogError::Parse(e.to_string()))?;
-        let sku = get_field(&record, "sku");
-        let name = get_field(&record, "name");
+        let sku = decode_csv_formula_neutralization(&get_field(&record, "sku"));
+        let name = decode_csv_formula_neutralization(&get_field(&record, "name"));
         if sku.is_empty() && name.is_empty() {
             continue;
         }
 
-        let category = get_field(&record, "category");
-        let description = get_field(&record, "description");
-        let keywords = get_field(&record, "keywords");
+        let category = decode_csv_formula_neutralization(&get_field(&record, "category"));
+        let description = decode_csv_formula_neutralization(&get_field(&record, "description"));
+        let keywords = decode_csv_formula_neutralization(&get_field(&record, "keywords"));
         let price = parse_price(&get_field(&record, "price"));
         let currency = {
-            let c = get_field(&record, "currency");
+            let c = decode_csv_formula_neutralization(&get_field(&record, "currency"));
             if c.is_empty() { "INR".to_owned() } else { c }
         };
         let stock = parse_stock(&get_field(&record, "stock"));
@@ -1297,5 +1330,58 @@ mod tests {
     fn url_encode_sku_encodes_utf8_bytes_not_codepoints() {
         assert_eq!(url_encode_sku("SKU-101"), "SKU-101");
         assert_eq!(url_encode_sku("café"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn csv_formula_neutralization_is_cwe1236_safe_and_reversible() {
+        let products = vec![
+            Product {
+                sku: "+ABC".to_owned(),
+                name: "=SUM(A1:A2)".to_owned(),
+                category: "'90s Retro".to_owned(),
+                description: "'+LITERAL".to_owned(),
+                keywords: "-tag".to_owned(),
+                price: Some(499.0),
+                currency: "INR".to_owned(),
+                stock: Some(3),
+                image_url: None,
+                upi_link: None,
+            },
+            Product {
+                sku: "SKU-101".to_owned(),
+                name: "Normal Cotton Kurti".to_owned(),
+                category: "Apparel".to_owned(),
+                description: "Regular description".to_owned(),
+                keywords: "kurti".to_owned(),
+                price: Some(449.5),
+                currency: "INR".to_owned(),
+                stock: Some(10),
+                image_url: None,
+                upi_link: None,
+            },
+        ];
+
+        let exported = export_sheet_csv(&products).expect("export sheet csv");
+        // Spreadsheet formula cells must be prefixed with apostrophe (CWE-1236).
+        assert!(exported.contains("'+ABC"));
+        assert!(exported.contains("'=SUM(A1:A2)"));
+        assert!(exported.contains("''+LITERAL"));
+
+        // Re-importing exported CSV restores exact original SKUs and fields without drift!
+        let reimported = parse_catalog_csv(&exported).expect("reimport csv");
+        assert_eq!(reimported.len(), 2);
+        assert_eq!(reimported[0].sku, "+ABC");
+        assert_eq!(reimported[0].name, "=SUM(A1:A2)");
+        assert_eq!(reimported[0].category, "'90s Retro");
+        assert_eq!(reimported[0].description, "'+LITERAL");
+        assert_eq!(reimported[0].keywords, "-tag");
+        assert_eq!(reimported[1].sku, "SKU-101");
+
+        // Price parser handles compact currency prefixes and leading/trailing decimal forms.
+        assert_eq!(parse_price("Rs499"), Some(499.0));
+        assert_eq!(parse_price("Rs. 899"), Some(899.0));
+        assert_eq!(parse_price("INR1250.50"), Some(1250.5));
+        assert_eq!(parse_price(".50"), Some(0.5));
+        assert_eq!(parse_price("499."), Some(499.0));
     }
 }

@@ -741,48 +741,73 @@ async fn create_catalog_item_handler(
         }
     };
 
-    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
-    let seed = match current_catalog_seed(&state).await {
-        Ok(items) => items,
+    // Run lock + SQLite commit + in-memory cache publication inside a spawned cancel-safe task so
+    // an HTTP client disconnect mid-save can never commit SQLite edits without publishing cache.
+    let state_bg = state.clone();
+    let product_bg = product.clone();
+    let result = match tokio::spawn(async move {
+        let _mutation_guard = state_bg.studio.catalog_mutation_lock.lock().await;
+        let seed = match current_catalog_seed(&state_bg).await {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::error!(error = %err, "Cannot seed catalog for create because active catalog fetch failed");
+                return Err(Err(
+                    "Active catalog is temporarily unavailable; please retry once it loads.",
+                ));
+            }
+        };
+        match state_bg
+            .storage
+            .create_catalog_item(&product_bg, Some(seed))
+            .await
+        {
+            Ok(snapshot) => {
+                publish_catalog_snapshot(&state_bg, &snapshot).await;
+                Ok(snapshot)
+            }
+            Err(err) => Err(Ok(err)),
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
         Err(err) => {
-            tracing::error!(error = %err, "Cannot seed catalog for create because active catalog fetch failed");
+            tracing::error!(error = %err, "Catalog create task failed");
             return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save product" })),
             )
                 .into_response();
         }
     };
 
-    match state
-        .storage
-        .create_catalog_item(&product, Some(seed))
-        .await
-    {
-        Ok(snapshot) => {
-            publish_catalog_snapshot(&state, &snapshot).await;
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "item": product,
-                    "total_items": snapshot.items.len()
-                })),
-            )
-                .into_response()
-        }
-        Err(StorageError::CatalogFull(max)) => (
+    match result {
+        Ok(snapshot) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "item": product,
+                "total_items": snapshot.items.len()
+            })),
+        )
+            .into_response(),
+        Err(Err(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(Ok(StorageError::CatalogFull(max))) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": format!("Catalog reached maximum limit of {max} products")
             })),
         )
             .into_response(),
-        Err(StorageError::DuplicateSku(sku)) => (
+        Err(Ok(StorageError::DuplicateSku(sku))) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("Product SKU `{sku}` already exists") })),
         )
             .into_response(),
-        Err(err) => {
+        Err(Ok(err)) => {
             tracing::error!(error = %err, "Failed to create catalog item");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -815,43 +840,66 @@ async fn update_catalog_item_handler(
         }
     };
 
-    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
-    let seed = match current_catalog_seed(&state).await {
-        Ok(items) => items,
+    let state_bg = state.clone();
+    let product_bg = product.clone();
+    let result = match tokio::spawn(async move {
+        let _mutation_guard = state_bg.studio.catalog_mutation_lock.lock().await;
+        let seed = match current_catalog_seed(&state_bg).await {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::error!(error = %err, "Cannot seed catalog for update because active catalog fetch failed");
+                return Err(Err(
+                    "Active catalog is temporarily unavailable; please retry once it loads.",
+                ));
+            }
+        };
+        match state_bg
+            .storage
+            .update_catalog_item(&existing_sku, &product_bg, Some(seed))
+            .await
+        {
+            Ok(snapshot) => {
+                publish_catalog_snapshot(&state_bg, &snapshot).await;
+                Ok(snapshot)
+            }
+            Err(err) => Err(Ok(err)),
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
         Err(err) => {
-            tracing::error!(error = %err, "Cannot seed catalog for update because active catalog fetch failed");
+            tracing::error!(error = %err, "Catalog update task failed");
             return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to update product" })),
             )
                 .into_response();
         }
     };
 
-    match state
-        .storage
-        .update_catalog_item(&existing_sku, &product, Some(seed))
-        .await
-    {
-        Ok(snapshot) => {
-            publish_catalog_snapshot(&state, &snapshot).await;
-            Json(json!({
-                "item": product,
-                "total_items": snapshot.items.len()
-            }))
-            .into_response()
-        }
-        Err(StorageError::NotFound(sku)) => (
+    match result {
+        Ok(snapshot) => Json(json!({
+            "item": product,
+            "total_items": snapshot.items.len()
+        }))
+        .into_response(),
+        Err(Err(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(Ok(StorageError::NotFound(sku))) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Product SKU `{sku}` was not found") })),
         )
             .into_response(),
-        Err(StorageError::DuplicateSku(sku)) => (
+        Err(Ok(StorageError::DuplicateSku(sku))) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("Target SKU `{sku}` already exists") })),
         )
             .into_response(),
-        Err(err) => {
+        Err(Ok(err)) => {
             tracing::error!(error = %err, "Failed to update catalog item");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -872,34 +920,57 @@ async fn delete_catalog_item_handler(
         return resp;
     }
 
-    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
-    let seed = match current_catalog_seed(&state).await {
-        Ok(items) => items,
+    let state_bg = state.clone();
+    let sku_bg = sku.clone();
+    let result = match tokio::spawn(async move {
+        let _mutation_guard = state_bg.studio.catalog_mutation_lock.lock().await;
+        let seed = match current_catalog_seed(&state_bg).await {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::error!(error = %err, "Cannot seed catalog for delete because active catalog fetch failed");
+                return Err(Err(
+                    "Active catalog is temporarily unavailable; please retry once it loads.",
+                ));
+            }
+        };
+        match state_bg.storage.delete_catalog_item(&sku_bg, Some(seed)).await {
+            Ok(snapshot) => {
+                publish_catalog_snapshot(&state_bg, &snapshot).await;
+                Ok(snapshot)
+            }
+            Err(err) => Err(Ok(err)),
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
         Err(err) => {
-            tracing::error!(error = %err, "Cannot seed catalog for delete because active catalog fetch failed");
+            tracing::error!(error = %err, "Catalog delete task failed");
             return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to delete product" })),
             )
                 .into_response();
         }
     };
 
-    match state.storage.delete_catalog_item(&sku, Some(seed)).await {
-        Ok(snapshot) => {
-            publish_catalog_snapshot(&state, &snapshot).await;
-            Json(json!({
-                "deleted_sku": sku,
-                "total_items": snapshot.items.len()
-            }))
-            .into_response()
-        }
-        Err(StorageError::NotFound(missing)) => (
+    match result {
+        Ok(snapshot) => Json(json!({
+            "deleted_sku": sku,
+            "total_items": snapshot.items.len()
+        }))
+        .into_response(),
+        Err(Err(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(Ok(StorageError::NotFound(missing))) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Product SKU `{missing}` was not found") })),
         )
             .into_response(),
-        Err(err) => {
+        Err(Ok(err)) => {
             tracing::error!(error = %err, "Failed to delete catalog item");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -931,8 +1002,6 @@ async fn sync_sheet_handler(
     ) {
         return resp;
     }
-
-    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
 
     let requested_url = req
         .sheet_csv_url
@@ -983,11 +1052,38 @@ async fn sync_sheet_handler(
         };
 
     let normalized_products = normalize_imported_skus(products, &[]);
-    let (synced_count, snapshot) = match state
-        .storage
-        .replace_all_catalog_items_with_sheet(normalized_products, persist_url.clone())
-        .await
+    // Detach SQLite commit + metadata + cache publication together so an HTTP client disconnect
+    // mid-sync never leaves SQLite ahead of the in-memory catalog or sync settings cache.
+    let state_bg = state.clone();
+    let persist_url_bg = persist_url.clone();
+    let commit_res = match tokio::spawn(async move {
+        let _mutation_guard = state_bg.studio.catalog_mutation_lock.lock().await;
+        let (synced_count, snapshot) = state_bg
+            .storage
+            .replace_all_catalog_items_with_sheet(normalized_products, persist_url_bg.clone())
+            .await?;
+        state_bg
+            .studio
+            .settings
+            .publish_sheet_sync_metadata(persist_url_bg, synced_count, snapshot.synced_at)
+            .await;
+        publish_catalog_snapshot(&state_bg, &snapshot).await;
+        Ok::<(usize, CatalogSnapshot), StorageError>((synced_count, snapshot))
+    })
+    .await
     {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(error = %err, "Sheet sync commit task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Fetched Google Sheet but failed to commit catalog revision to SQLite" })),
+            )
+                .into_response();
+        }
+    };
+
+    let (synced_count, snapshot) = match commit_res {
         Ok(res) => res,
         Err(StorageError::CatalogFull(max)) => {
             return (
@@ -1007,13 +1103,6 @@ async fn sync_sheet_handler(
                 .into_response();
         }
     };
-
-    state
-        .studio
-        .settings
-        .publish_sheet_sync_metadata(persist_url, synced_count, snapshot.synced_at)
-        .await;
-    publish_catalog_snapshot(&state, &snapshot).await;
 
     let snap = state.studio.settings.catalog_snapshot();
     Json(json!({
@@ -1076,51 +1165,70 @@ async fn import_csv_handler(
             .into_response();
     }
 
-    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
     let mode = req.mode.trim().to_ascii_lowercase();
-    let res = if mode == "upsert" {
-        let seed = match current_catalog_seed(&state).await {
-            Ok(items) => items,
-            Err(err) => {
-                tracing::error!(error = %err, "Cannot upsert CSV because active catalog fetch failed");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
-                )
-                    .into_response();
-            }
+    let is_upsert = mode == "upsert";
+    let state_bg = state.clone();
+    let result = match tokio::spawn(async move {
+        let _mutation_guard = state_bg.studio.catalog_mutation_lock.lock().await;
+        let res = if is_upsert {
+            let seed = match current_catalog_seed(&state_bg).await {
+                Ok(items) => items,
+                Err(err) => {
+                    tracing::error!(error = %err, "Cannot upsert CSV because active catalog fetch failed");
+                    return Err(Err(
+                        "Active catalog is temporarily unavailable; please retry once it loads.",
+                    ));
+                }
+            };
+            let existing_skus: Vec<String> = seed.iter().map(|p| p.sku.clone()).collect();
+            let normalized = normalize_imported_skus(parsed, &existing_skus);
+            state_bg
+                .storage
+                .upsert_catalog_items(normalized, Some(seed))
+                .await
+        } else {
+            let normalized = normalize_imported_skus(parsed, &[]);
+            state_bg.storage.replace_all_catalog_items(normalized).await
         };
-        let existing_skus: Vec<String> = seed.iter().map(|p| p.sku.clone()).collect();
-        let normalized = normalize_imported_skus(parsed, &existing_skus);
-        state
-            .storage
-            .upsert_catalog_items(normalized, Some(seed))
-            .await
-    } else {
-        let normalized = normalize_imported_skus(parsed, &[]);
-        state.storage.replace_all_catalog_items(normalized).await
+        match res {
+            Ok((imported_count, snapshot)) => {
+                publish_catalog_snapshot(&state_bg, &snapshot).await;
+                Ok((imported_count, snapshot))
+            }
+            Err(err) => Err(Ok(err)),
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(error = %err, "Catalog CSV import task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save imported CSV products" })),
+            )
+                .into_response();
+        }
     };
 
-    match res {
-        Ok((imported_count, snapshot)) => {
-            publish_catalog_snapshot(&state, &snapshot).await;
-            Json(json!({
-                "ok": true,
-                "mode": if mode == "upsert" { "upsert" } else { "replace" },
-                "imported_count": imported_count,
-                "total_items": snapshot.items.len(),
-                "items": snapshot.items
-            }))
-            .into_response()
-        }
-        Err(StorageError::CatalogFull(max)) => (
+    match result {
+        Ok((imported_count, snapshot)) => Json(json!({
+            "ok": true,
+            "mode": if is_upsert { "upsert" } else { "replace" },
+            "imported_count": imported_count,
+            "total_items": snapshot.items.len(),
+            "items": snapshot.items
+        }))
+        .into_response(),
+        Err(Err(msg)) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": msg }))).into_response(),
+        Err(Ok(StorageError::CatalogFull(max))) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": format!("Import would exceed maximum catalog capacity of {max} distinct products")
             })),
         )
             .into_response(),
-        Err(err) => {
+        Err(Ok(err)) => {
             tracing::error!(error = %err, "Failed to import CSV into SQLite");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1283,7 +1391,21 @@ async fn update_ai_settings_handler(
         return resp;
     }
 
-    match state.studio.settings.update_ai(&state.storage, patch).await {
+    let settings = Arc::clone(&state.studio.settings);
+    let storage = state.storage.clone();
+    let res = match tokio::spawn(async move { settings.update_ai(&storage, patch).await }).await {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::error!(error = %err, "AI settings save task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save AI settings" })),
+            )
+                .into_response();
+        }
+    };
+
+    match res {
         Ok(view) => Json(view).into_response(),
         Err(SettingsError::Validation(msg)) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()

@@ -53,6 +53,8 @@ pub enum StorageError {
         "found {0} legacy pending webhook message(s) without an owning phone_id; either assign their verified owner (`UPDATE processed_messages SET phone_id = '<PHONE_ID>' WHERE status = 'pending' AND phone_id = ''`) or clear abandoned test rows (`DELETE FROM processed_messages WHERE status = 'pending' AND phone_id = ''`) before starting live recovery"
     )]
     UnownedPendingMigration(usize),
+    #[error("live webhook intake deferred while inbox recovery or mode transition is active")]
+    RecoveryFenced,
     #[error("product SKU `{0}` already exists")]
     DuplicateSku(String),
     #[error("product SKU `{0}` was not found")]

@@ -1880,6 +1880,64 @@ async fn managed_catalog_revision_fence_rejects_stale_uninitialized_fallback() {
         outcome.products[0].sku, "NEW-1",
         "stale uninitialized fallback (rev 0) must never overwrite committed managed revision"
     );
+
+    // Part B: Obsolete failed fallback refresh must NOT mark a newer committed snapshot stale or
+    // return an obsolete fetch_error!
+    let entered_err = Arc::new(tokio::sync::Notify::new());
+    let release_err = Arc::new(tokio::sync::Notify::new());
+    let en2 = Arc::clone(&entered_err);
+    let rel2 = Arc::clone(&release_err);
+    let failing_sheet = Router::new().route(
+        "/fail.csv",
+        get(move || {
+            let en2 = Arc::clone(&en2);
+            let rel2 = Arc::clone(&rel2);
+            async move {
+                en2.notify_one();
+                rel2.notified().await;
+                StatusCode::BAD_GATEWAY
+            }
+        }),
+    );
+    let fail_base = spawn_mock_server(failing_sheet).await;
+    let storage2 = StateStore::open(":memory:").expect("sqlite 2");
+    let client2 = autocatalog_whatsapp::build_http_client().expect("http 2");
+    let catalog2 = Arc::new(CatalogStore::managed(
+        storage2.clone(),
+        Some((format!("{fail_base}/fail.csv"), client2)),
+        300,
+    ));
+
+    let cat_task2 = Arc::clone(&catalog2);
+    let fail_handle = tokio::spawn(async move { cat_task2.fetch_catalog().await });
+    entered_err.notified().await;
+
+    let imported2 = Product {
+        sku: "FRESH-2".to_owned(),
+        name: "Committed Item".to_owned(),
+        category: "Home".to_owned(),
+        description: String::new(),
+        keywords: "fresh".to_owned(),
+        price: Some(199.0),
+        currency: "INR".to_owned(),
+        stock: Some(4),
+        image_url: None,
+        upi_link: None,
+    };
+    let (_, snap2) = storage2
+        .replace_all_catalog_items(vec![imported2])
+        .await
+        .expect("replace 2");
+    catalog2
+        .replace_cached_products_at_revision(snap2.items, "sqlite_managed", snap2.revision)
+        .await;
+
+    release_err.notify_one();
+    let outcome2 = fail_handle.await.expect("join 2").expect("fresh ok");
+    assert_eq!(outcome2.products[0].sku, "FRESH-2");
+    assert!(!outcome2.served_stale);
+    assert!(outcome2.fetch_error.is_none());
+    assert!(!catalog2.health_snapshot().await.stale);
 }
 
 #[derive(Clone)]

@@ -374,8 +374,8 @@ impl DynamicWhatsAppTransport {
         }
         let snap = self.settings.whatsapp_snapshot();
         let phone_id = snap.phone_id.ok_or(TransportError::LiveDeliveryPaused)?;
-        if let Some(expected) = expected_owner_phone_id.filter(|s| !s.is_empty())
-            && expected != phone_id
+        if let Some(expected) = expected_owner_phone_id
+            && (expected.is_empty() || expected != phone_id)
         {
             return Err(TransportError::OwnerMismatch {
                 expected: expected.to_owned(),
@@ -433,7 +433,7 @@ impl WhatsAppTransport for DynamicWhatsAppTransport {
         }
         let snap = self.settings.whatsapp_snapshot();
         let active_phone_id = snap.phone_id.ok_or(TransportError::LiveDeliveryPaused)?;
-        if !owner_phone_id.is_empty() && owner_phone_id != active_phone_id {
+        if owner_phone_id.is_empty() || owner_phone_id != active_phone_id {
             return Err(TransportError::OwnerMismatch {
                 expected: owner_phone_id.to_owned(),
                 active: active_phone_id,
