@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use crate::ai::AiAssistant;
 use crate::catalog::{CatalogStore, Product, search_products};
 use crate::i18n::Lang;
 use crate::rate_limit::KeyedLimiter;
+use crate::settings::RuntimeSettings;
 use crate::storage::StateStore;
 use crate::whatsapp::{AdminNotifier, OutboundReply, ReplyMode, WhatsAppTransport};
 
@@ -41,6 +43,9 @@ pub struct BotOutcome {
     pub catalog_count: usize,
     pub error: Option<String>,
     pub disposition: DeliveryDisposition,
+    pub ai_used: bool,
+    pub ai_model: Option<String>,
+    pub ai_fallback_reason: Option<String>,
 }
 
 /// Core AutoCatalog message router shared identically across live Meta webhooks,
@@ -52,6 +57,8 @@ pub struct BotEngine {
     sender_limiter: KeyedLimiter,
     default_reply_mode: ReplyMode,
     support_contact: Option<String>,
+    runtime_settings: Option<Arc<RuntimeSettings>>,
+    ai_assistant: Option<Arc<AiAssistant>>,
 }
 
 impl BotEngine {
@@ -72,11 +79,33 @@ impl BotEngine {
             support_contact: support_contact
                 .map(|c| c.trim().to_owned())
                 .filter(|c| !c.is_empty()),
+            runtime_settings: None,
+            ai_assistant: None,
         }
     }
 
-    pub fn default_reply_mode(&self) -> &ReplyMode {
-        &self.default_reply_mode
+    pub fn with_runtime_settings(mut self, settings: Arc<RuntimeSettings>) -> Self {
+        self.runtime_settings = Some(settings);
+        self
+    }
+
+    pub fn with_ai_assistant(mut self, ai: Arc<AiAssistant>) -> Self {
+        self.ai_assistant = Some(ai);
+        self
+    }
+
+    pub fn default_reply_mode(&self) -> ReplyMode {
+        if let Some(ref settings) = self.runtime_settings {
+            return settings.effective_reply_mode();
+        }
+        self.default_reply_mode.clone()
+    }
+
+    fn effective_support_contact(&self) -> Option<String> {
+        if let Some(ref settings) = self.runtime_settings {
+            return settings.whatsapp_snapshot().support_contact;
+        }
+        self.support_contact.clone()
     }
 
     pub fn recovery_send_interval(&self) -> std::time::Duration {
@@ -118,7 +147,7 @@ impl BotEngine {
         catalog_override: Option<&[Product]>,
         context: DispatchContext,
     ) -> BotOutcome {
-        let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode.clone());
+        let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode());
 
         // Recovered messages already awaited per-sender quota before acquiring a shared permit,
         // so only Live/Simulated paths check quota here (avoiding double consumption).
@@ -137,16 +166,15 @@ impl BotEngine {
                 catalog_count: 0,
                 error: None,
                 disposition: DeliveryDisposition::Delivered,
+                ai_used: false,
+                ai_model: None,
+                ai_fallback_reason: None,
             };
         }
 
         // UTF-8 safe normalization and 100-character query clamp.
-        let normalized: String = raw_text
-            .trim()
-            .to_lowercase()
-            .chars()
-            .take(MAX_QUERY_CHARS)
-            .collect();
+        let trimmed_query: String = raw_text.trim().chars().take(MAX_QUERY_CHARS).collect();
+        let normalized: String = trimmed_query.to_lowercase();
 
         let current_lang = match self.storage.get_user_language(sender).await {
             Ok(l) => l,
@@ -174,6 +202,9 @@ impl BotEngine {
                     catalog_count: catalog_override.map_or(0, <[Product]>::len),
                     error: Some(msg),
                     disposition,
+                    ai_used: false,
+                    ai_model: None,
+                    ai_fallback_reason: None,
                 };
             }
 
@@ -192,6 +223,9 @@ impl BotEngine {
                 catalog_count: catalog_override.map_or(0, <[Product]>::len),
                 error,
                 disposition,
+                ai_used: false,
+                ai_model: None,
+                ai_fallback_reason: None,
             };
         }
 
@@ -214,6 +248,9 @@ impl BotEngine {
                 catalog_count: catalog_override.map_or(0, <[Product]>::len),
                 error,
                 disposition,
+                ai_used: false,
+                ai_model: None,
+                ai_fallback_reason: None,
             };
         }
 
@@ -249,12 +286,116 @@ impl BotEngine {
                         catalog_count: 0,
                         error: Some(msg),
                         disposition,
+                        ai_used: false,
+                        ai_model: None,
+                        ai_fallback_reason: None,
                     };
                 }
             }
         };
 
         let catalog_count = products.len();
+
+        // Keep explicit `all` and exact SKU lookups instant and deterministic without LLM latency.
+        let is_exact_sku = products
+            .iter()
+            .any(|p| !p.sku.is_empty() && p.sku.eq_ignore_ascii_case(&normalized));
+
+        let mut ai_fallback_reason: Option<String> = None;
+
+        if normalized != "all"
+            && !is_exact_sku
+            && let (Some(settings), Some(ai)) = (&self.runtime_settings, &self.ai_assistant)
+        {
+            let ai_cfg = settings.ai_snapshot();
+            if ai_cfg.enabled
+                && let Some(ref api_key) = ai_cfg.api_key
+                && !api_key.is_empty()
+            {
+                let shop_name = settings.whatsapp_snapshot().shop_name;
+                match ai
+                    .recommend(
+                        api_key,
+                        &ai_cfg.model,
+                        &ai_cfg.persona,
+                        &shop_name,
+                        &trimmed_query,
+                        lang,
+                        &products,
+                        ai_cfg.max_recommendations,
+                    )
+                    .await
+                {
+                    Ok(grounded) => {
+                        if !grounded.products.is_empty() {
+                            let replies = build_ai_grounded_replies(
+                                sender,
+                                &grounded.intro_message,
+                                &grounded.products,
+                                lang,
+                                &reply_mode,
+                            );
+                            let (error, disposition) = self
+                                .send_batch_or_fallback(sender, lang, &replies, transport, context)
+                                .await;
+                            return BotOutcome {
+                                language: lang,
+                                reply_mode,
+                                rate_limited: false,
+                                matched_count: grounded.products.len(),
+                                catalog_count,
+                                error,
+                                disposition,
+                                ai_used: true,
+                                ai_model: Some(grounded.model),
+                                ai_fallback_reason: None,
+                            };
+                        }
+
+                        // If AI returned 0 verified SKUs, check deterministic search as safety net
+                        // before sending AI's zero-match guidance reply.
+                        let det_results = search_products(&products, &normalized);
+                        if det_results.is_empty() {
+                            let reply = OutboundReply::Text {
+                                to: sender.to_owned(),
+                                body: truncate_chars(
+                                    &grounded.intro_message,
+                                    MAX_META_TEXT_BODY_CHARS,
+                                ),
+                            };
+                            let (error, disposition) = self
+                                .send_or_fallback(sender, lang, &reply, transport, context)
+                                .await;
+                            return BotOutcome {
+                                language: lang,
+                                reply_mode,
+                                rate_limited: false,
+                                matched_count: 0,
+                                catalog_count,
+                                error,
+                                disposition,
+                                ai_used: true,
+                                ai_model: Some(grounded.model),
+                                ai_fallback_reason: None,
+                            };
+                        }
+
+                        ai_fallback_reason = Some(
+                            "AI returned 0 verified SKUs; served deterministic match".to_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        tracing::warn!(
+                            error = %reason,
+                            "Gemini AI recommendation failed; falling back to deterministic search"
+                        );
+                        ai_fallback_reason = Some(reason);
+                    }
+                }
+            }
+        }
+
         let results = search_products(&products, &normalized);
         let matched_count = results.len();
 
@@ -271,6 +412,9 @@ impl BotEngine {
             catalog_count,
             error,
             disposition,
+            ai_used: false,
+            ai_model: None,
+            ai_fallback_reason,
         }
     }
 
@@ -317,16 +461,36 @@ impl BotEngine {
         (None, DeliveryDisposition::Delivered)
     }
 
+    async fn send_batch_or_fallback(
+        &self,
+        sender: &str,
+        lang: Lang,
+        replies: &[OutboundReply],
+        transport: &dyn WhatsAppTransport,
+        context: DispatchContext,
+    ) -> (Option<String>, DeliveryDisposition) {
+        for reply in replies {
+            let (err, disp) = self
+                .send_or_fallback(sender, lang, reply, transport, context)
+                .await;
+            if err.is_some() {
+                return (err, disp);
+            }
+        }
+        (None, DeliveryDisposition::Delivered)
+    }
+
     async fn send_localized_error(
         &self,
         sender: &str,
         lang: Lang,
         transport: &dyn WhatsAppTransport,
     ) -> DeliveryDisposition {
+        let support = self.effective_support_contact();
         let fallback = OutboundReply::Text {
             to: sender.to_owned(),
             body: truncate_chars(
-                &lang.temporary_error(self.support_contact.as_deref()),
+                &lang.temporary_error(support.as_deref()),
                 MAX_META_TEXT_BODY_CHARS,
             ),
         };
@@ -339,6 +503,77 @@ impl BotEngine {
             };
         }
         DeliveryDisposition::Delivered
+    }
+}
+
+fn build_ai_grounded_replies(
+    sender: &str,
+    intro: &str,
+    results: &[Product],
+    lang: Lang,
+    mode: &ReplyMode,
+) -> Vec<OutboundReply> {
+    match results {
+        [] => vec![OutboundReply::Text {
+            to: sender.to_owned(),
+            body: truncate_chars(intro, MAX_META_TEXT_BODY_CHARS),
+        }],
+        [single] => match mode {
+            ReplyMode::NativeMeta { catalog_id } => vec![
+                OutboundReply::Text {
+                    to: sender.to_owned(),
+                    body: truncate_chars(intro, MAX_META_TEXT_BODY_CHARS),
+                },
+                OutboundReply::SingleProduct {
+                    to: sender.to_owned(),
+                    catalog_id: catalog_id.clone(),
+                    sku: single.sku.clone(),
+                    body_text: lang.product_detail_body().to_owned(),
+                },
+            ],
+            ReplyMode::TextCard => {
+                let card = format!("{intro}\n\n{}", format_single_product_card(single, lang));
+                if let Some(ref image_url) = single.image_url {
+                    vec![OutboundReply::ImageCard {
+                        to: sender.to_owned(),
+                        image_url: image_url.clone(),
+                        caption: truncate_chars(&card, MAX_META_IMAGE_CAPTION_CHARS),
+                    }]
+                } else {
+                    vec![OutboundReply::Text {
+                        to: sender.to_owned(),
+                        body: truncate_chars(&card, MAX_META_TEXT_BODY_CHARS),
+                    }]
+                }
+            }
+        },
+        many => match mode {
+            ReplyMode::NativeMeta { catalog_id } => vec![
+                OutboundReply::Text {
+                    to: sender.to_owned(),
+                    body: truncate_chars(intro, MAX_META_TEXT_BODY_CHARS),
+                },
+                OutboundReply::ProductList {
+                    to: sender.to_owned(),
+                    catalog_id: catalog_id.clone(),
+                    header_text: lang.multiple_results_header(many.len()),
+                    body_text: lang.product_list_body().to_owned(),
+                    section_title: lang.search_results_section_title().to_owned(),
+                    skus: many.iter().map(|p| p.sku.clone()).collect(),
+                },
+            ],
+            ReplyMode::TextCard => {
+                let header = lang.multiple_results_header(many.len());
+                let body = format!(
+                    "{intro}\n\n{}",
+                    format_product_list_card(&header, many, lang)
+                );
+                vec![OutboundReply::Text {
+                    to: sender.to_owned(),
+                    body: truncate_chars(&body, MAX_META_TEXT_BODY_CHARS),
+                }]
+            }
+        },
     }
 }
 

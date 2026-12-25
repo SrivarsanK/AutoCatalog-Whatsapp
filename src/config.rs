@@ -66,10 +66,15 @@ pub struct Config {
     pub meta_api_base: String,
     pub meta_api_version: String,
     pub sheet_csv_url: Option<String>,
+    pub allow_insecure_sheet_url: bool,
     pub cache_ttl_secs: u64,
     pub shop_name: String,
     pub support_contact: Option<String>,
     pub admin_phone: Option<String>,
+    pub admin_dashboard_token: Option<SecretString>,
+    pub gemini_api_key: Option<SecretString>,
+    pub gemini_api_base: String,
+    pub gemini_model: String,
     pub db_path: String,
     pub sender_rate_limit_per_min: u32,
     pub simulator_rate_limit_per_min: u32,
@@ -135,10 +140,28 @@ impl Config {
             Some("true" | "1" | "yes")
         );
 
+        let allow_insecure_gemini_base = matches!(
+            get_trimmed("ALLOW_INSECURE_GEMINI_API_BASE")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("true" | "1" | "yes")
+        );
+
+        let allow_insecure_sheet_url = matches!(
+            get_trimmed("ALLOW_INSECURE_SHEET_URL")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("true" | "1" | "yes")
+        );
+
         let app_secret = get_trimmed("APP_SECRET").map(SecretString::new);
         let verify_token = get_trimmed("VERIFY_TOKEN").map(SecretString::new);
         let wa_token = get_trimmed("WA_TOKEN").map(SecretString::new);
         let phone_id = get_trimmed("PHONE_ID");
+        let admin_dashboard_token = get_trimmed("ADMIN_DASHBOARD_TOKEN").map(SecretString::new);
+        let gemini_api_key = get_trimmed("GEMINI_API_KEY").map(SecretString::new);
 
         if run_mode == RunMode::Production {
             if app_secret.as_ref().is_none_or(SecretString::is_empty) {
@@ -211,6 +234,29 @@ impl Config {
             .or_else(|| get_trimmed("META_GRAPH_VERSION"))
             .unwrap_or_else(|| "v22.0".to_owned());
 
+        let gemini_api_base = get_trimmed("GEMINI_API_BASE")
+            .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+        validate_https_api_base(
+            &gemini_api_base,
+            "GEMINI_API_BASE",
+            run_mode,
+            allow_insecure_gemini_base,
+        )?;
+
+        let gemini_model =
+            get_trimmed("GEMINI_MODEL").unwrap_or_else(|| "gemini-2.5-flash".to_owned());
+        if !crate::ai::is_allowed_gemini_model(&gemini_model) {
+            return Err(ConfigError::InvalidValue {
+                key: "GEMINI_MODEL",
+                reason: format!(
+                    "unsupported model `{gemini_model}` (allowed: {})",
+                    crate::ai::ALLOWED_GEMINI_MODELS.join(", ")
+                ),
+            });
+        }
+
         let sheet_csv_url = get_trimmed("SHEET_CSV_URL");
         if let Some(ref raw_url) = sheet_csv_url {
             let parsed = url::Url::parse(raw_url).map_err(|e| ConfigError::InvalidValue {
@@ -239,10 +285,15 @@ impl Config {
             meta_api_base,
             meta_api_version,
             sheet_csv_url,
+            allow_insecure_sheet_url,
             cache_ttl_secs,
             shop_name: get_trimmed("SHOP_NAME").unwrap_or_else(|| "AutoCatalog Store".to_owned()),
             support_contact: get_trimmed("SUPPORT_CONTACT"),
             admin_phone: get_trimmed("ADMIN_PHONE"),
+            admin_dashboard_token,
+            gemini_api_key,
+            gemini_api_base,
+            gemini_model,
             db_path: get_trimmed("DB_PATH").unwrap_or_else(|| "autocatalog.db".to_owned()),
             sender_rate_limit_per_min,
             simulator_rate_limit_per_min,
@@ -270,20 +321,31 @@ fn validate_meta_api_base(
     run_mode: RunMode,
     allow_insecure_meta_base: bool,
 ) -> Result<(), ConfigError> {
+    validate_https_api_base(raw_url, "META_API_BASE", run_mode, allow_insecure_meta_base)
+}
+
+fn validate_https_api_base(
+    raw_url: &str,
+    key: &'static str,
+    run_mode: RunMode,
+    allow_insecure: bool,
+) -> Result<(), ConfigError> {
     let parsed = url::Url::parse(raw_url).map_err(|e| ConfigError::InvalidValue {
-        key: "META_API_BASE",
+        key,
         reason: e.to_string(),
     })?;
 
     match parsed.scheme() {
         "https" => Ok(()),
-        "http" if allow_insecure_meta_base || run_mode == RunMode::SimulatorOnly => Ok(()),
+        "http" if allow_insecure || run_mode == RunMode::SimulatorOnly => Ok(()),
         "http" => Err(ConfigError::InvalidValue {
-            key: "META_API_BASE",
-            reason: "must use https scheme in production (set ALLOW_INSECURE_META_API_BASE=true only for local testing)".to_owned(),
+            key,
+            reason: format!(
+                "must use https scheme in production (set ALLOW_INSECURE_{key}=true only for local testing)"
+            ),
         }),
         _ => Err(ConfigError::InvalidValue {
-            key: "META_API_BASE",
+            key,
             reason: "must use https scheme".to_owned(),
         }),
     }

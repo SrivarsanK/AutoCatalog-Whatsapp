@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::catalog::MAX_WHATSAPP_LIST_ITEMS;
 use crate::config::SecretString;
+use crate::settings::RuntimeSettings;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -303,6 +305,345 @@ impl WhatsAppTransport for DryRunTransport {
     }
 }
 
+struct CachedMetaClient {
+    phone_id: String,
+    api_version: String,
+    token_fingerprint: String,
+    transport: Arc<MetaCloudTransport>,
+}
+
+/// Hot-switchable WhatsApp transport driven by `RuntimeSettings` so merchants can toggle
+/// between Simulator Mode (`DryRunTransport`) and Live Meta WhatsApp Cloud API Mode without
+/// restarting or redeploying the server.
+pub struct DynamicWhatsAppTransport {
+    client: reqwest::Client,
+    meta_api_base: String,
+    settings: Arc<RuntimeSettings>,
+    cached: RwLock<Option<CachedMetaClient>>,
+}
+
+impl DynamicWhatsAppTransport {
+    pub fn new(
+        client: reqwest::Client,
+        meta_api_base: impl Into<String>,
+        settings: Arc<RuntimeSettings>,
+    ) -> Self {
+        Self {
+            client,
+            meta_api_base: meta_api_base.into().trim_end_matches('/').to_owned(),
+            settings,
+            cached: RwLock::new(None),
+        }
+    }
+
+    async fn resolve_live_transport(&self) -> Option<Arc<MetaCloudTransport>> {
+        let snap = self.settings.whatsapp_snapshot();
+        if snap.effective_transport_kind() != TransportKind::MetaCloud {
+            return None;
+        }
+        let phone_id = snap.phone_id?;
+        let wa_token = snap.wa_token?;
+        let api_version = snap.meta_api_version;
+        let token_fp = format!(
+            "{}:{}",
+            wa_token.expose().len(),
+            hex::encode(Sha256::digest(wa_token.expose().as_bytes()))
+        );
+
+        {
+            let guard = self.cached.read().await;
+            if let Some(entry) = guard.as_ref()
+                && entry.phone_id == phone_id
+                && entry.api_version == api_version
+                && entry.token_fingerprint == token_fp
+            {
+                return Some(Arc::clone(&entry.transport));
+            }
+        }
+
+        let transport = Arc::new(MetaCloudTransport::new(
+            self.client.clone(),
+            &self.meta_api_base,
+            &api_version,
+            &phone_id,
+            wa_token,
+        ));
+        let mut guard = self.cached.write().await;
+        *guard = Some(CachedMetaClient {
+            phone_id,
+            api_version,
+            token_fingerprint: token_fp,
+            transport: Arc::clone(&transport),
+        });
+        Some(transport)
+    }
+}
+
+impl WhatsAppTransport for DynamicWhatsAppTransport {
+    fn send<'a>(&'a self, reply: &'a OutboundReply) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move {
+            if let Some(live) = self.resolve_live_transport().await {
+                live.send(reply).await
+            } else {
+                DryRunTransport.send(reply).await
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetaPhoneProfile {
+    pub display_phone_number: Option<String>,
+    pub verified_name: Option<String>,
+    pub quality_rating: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetaTestSendReport {
+    pub ok: bool,
+    pub verified_connection: bool,
+    pub message_sent: bool,
+    pub api_version: String,
+    pub phone_id: String,
+    pub verify_http_status: u16,
+    pub send_http_status: Option<u16>,
+    pub phone_profile: Option<MetaPhoneProfile>,
+    pub message_id: Option<String>,
+    pub meta_error: Option<Value>,
+    pub summary: String,
+}
+
+/// Verify Meta Graph API credentials (`GET /{version}/{phone_id}`) and optionally send a real
+/// test WhatsApp message (`POST /{version}/{phone_id}/messages`), returning exact sanitized Meta
+/// delivery status without ever echoing the access token.
+pub async fn verify_and_test_send_whatsapp(
+    client: &reqwest::Client,
+    meta_api_base: &str,
+    api_version: &str,
+    phone_id: &str,
+    wa_token: &SecretString,
+    recipient: Option<&str>,
+    message_body: &str,
+) -> MetaTestSendReport {
+    let base = meta_api_base.trim_end_matches('/');
+    let version = api_version.trim_matches('/');
+
+    // Step 1: Verify Phone Number ID & Access Token via Graph API.
+    let verify_url = format!(
+        "{base}/{version}/{phone_id}?fields=display_phone_number,verified_name,quality_rating"
+    );
+    let verify_res = client
+        .get(&verify_url)
+        .bearer_auth(wa_token.expose())
+        .send()
+        .await;
+
+    let (verify_status, phone_profile, verify_err) = match verify_res {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let raw = read_bounded_meta_body(resp, 64 * 1024).await;
+            if (200..300).contains(&status) {
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+                let profile = MetaPhoneProfile {
+                    display_phone_number: parsed
+                        .get("display_phone_number")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    verified_name: parsed
+                        .get("verified_name")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    quality_rating: parsed
+                        .get("quality_rating")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                };
+                (status, Some(profile), None)
+            } else {
+                (status, None, Some(parse_meta_error_body(&raw)))
+            }
+        }
+        Err(err) => {
+            let msg = err.without_url().to_string();
+            return MetaTestSendReport {
+                ok: false,
+                verified_connection: false,
+                message_sent: false,
+                api_version: version.to_owned(),
+                phone_id: phone_id.to_owned(),
+                verify_http_status: 0,
+                send_http_status: None,
+                phone_profile: None,
+                message_id: None,
+                meta_error: Some(json!({ "message": msg })),
+                summary: format!("Network error reaching Meta Graph API: {msg}"),
+            };
+        }
+    };
+
+    let verified_connection = verify_err.is_none();
+
+    let Some(to) = recipient.filter(|r| !r.trim().is_empty()) else {
+        let summary = if verified_connection {
+            match &phone_profile {
+                Some(p) if p.verified_name.is_some() || p.display_phone_number.is_some() => {
+                    format!(
+                        "Connected to {} ({})",
+                        p.verified_name.as_deref().unwrap_or("Meta WhatsApp"),
+                        p.display_phone_number.as_deref().unwrap_or(phone_id)
+                    )
+                }
+                _ => format!("Meta Graph API {version} credentials verified"),
+            }
+        } else {
+            format!("Meta Graph API verification failed (HTTP {verify_status})")
+        };
+        return MetaTestSendReport {
+            ok: verified_connection,
+            verified_connection,
+            message_sent: false,
+            api_version: version.to_owned(),
+            phone_id: phone_id.to_owned(),
+            verify_http_status: verify_status,
+            send_http_status: None,
+            phone_profile,
+            message_id: None,
+            meta_error: verify_err,
+            summary,
+        };
+    };
+
+    // If credential verification failed, stop cleanly and surface Meta's exact error.
+    if !verified_connection {
+        return MetaTestSendReport {
+            ok: false,
+            verified_connection: false,
+            message_sent: false,
+            api_version: version.to_owned(),
+            phone_id: phone_id.to_owned(),
+            verify_http_status: verify_status,
+            send_http_status: None,
+            phone_profile: None,
+            message_id: None,
+            meta_error: verify_err,
+            summary: format!(
+                "Meta Graph API credential verification failed (HTTP {verify_status}); test message was not sent"
+            ),
+        };
+    }
+
+    // Step 2: Send real WhatsApp text message via Graph API.
+    let send_url = format!("{base}/{version}/{phone_id}/messages");
+    let reply = OutboundReply::Text {
+        to: to.to_owned(),
+        body: message_body.to_owned(),
+    };
+    let send_res = client
+        .post(&send_url)
+        .bearer_auth(wa_token.expose())
+        .json(&reply.to_meta_json())
+        .send()
+        .await;
+
+    match send_res {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let raw = read_bounded_meta_body(resp, 64 * 1024).await;
+            if (200..300).contains(&status) {
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+                let message_id = parsed
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|m| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let summary = match &message_id {
+                    Some(id) => format!("Delivered test WhatsApp message (id: {id})"),
+                    None => format!("Meta Cloud API accepted test message (HTTP {status})"),
+                };
+                MetaTestSendReport {
+                    ok: true,
+                    verified_connection: true,
+                    message_sent: true,
+                    api_version: version.to_owned(),
+                    phone_id: phone_id.to_owned(),
+                    verify_http_status: verify_status,
+                    send_http_status: Some(status),
+                    phone_profile,
+                    message_id,
+                    meta_error: None,
+                    summary,
+                }
+            } else {
+                let err_val = parse_meta_error_body(&raw);
+                MetaTestSendReport {
+                    ok: false,
+                    verified_connection: true,
+                    message_sent: false,
+                    api_version: version.to_owned(),
+                    phone_id: phone_id.to_owned(),
+                    verify_http_status: verify_status,
+                    send_http_status: Some(status),
+                    phone_profile,
+                    message_id: None,
+                    meta_error: Some(err_val),
+                    summary: format!(
+                        "Credentials verified, but Meta rejected test message (HTTP {status})"
+                    ),
+                }
+            }
+        }
+        Err(err) => {
+            let msg = err.without_url().to_string();
+            MetaTestSendReport {
+                ok: false,
+                verified_connection: true,
+                message_sent: false,
+                api_version: version.to_owned(),
+                phone_id: phone_id.to_owned(),
+                verify_http_status: verify_status,
+                send_http_status: None,
+                phone_profile,
+                message_id: None,
+                meta_error: Some(json!({ "message": msg })),
+                summary: format!("Credentials verified, but network error sending test: {msg}"),
+            }
+        }
+    }
+}
+
+async fn read_bounded_meta_body(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn parse_meta_error_body(raw: &str) -> Value {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Some(err_obj) = parsed.get("error")
+    {
+        return json!({
+            "message": err_obj.get("message").and_then(Value::as_str).unwrap_or("Meta API error"),
+            "type": err_obj.get("type").and_then(Value::as_str),
+            "code": err_obj.get("code"),
+            "error_subcode": err_obj.get("error_subcode"),
+            "fbtrace_id": err_obj.get("fbtrace_id").and_then(Value::as_str),
+        });
+    }
+    json!({ "message": raw.trim().chars().take(240).collect::<String>() })
+}
+
 fn reply_kind_name(reply: &OutboundReply) -> &'static str {
     match reply {
         OutboundReply::Text { .. } => "text",
@@ -355,6 +696,7 @@ impl WhatsAppTransport for MemoryTransport {
 /// Rate-limited admin alert sender (max 1 WhatsApp alert per minute per error type).
 pub struct AdminNotifier {
     admin_phone: Option<String>,
+    runtime_settings: Option<Arc<RuntimeSettings>>,
     cooldown: Duration,
     last_sent: AsyncMutex<HashMap<String, Instant>>,
 }
@@ -369,9 +711,22 @@ impl AdminNotifier {
             admin_phone: admin_phone
                 .map(|p| p.trim().to_owned())
                 .filter(|p| !p.is_empty()),
+            runtime_settings: None,
             cooldown,
             last_sent: AsyncMutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_runtime_settings(mut self, settings: Arc<RuntimeSettings>) -> Self {
+        self.runtime_settings = Some(settings);
+        self
+    }
+
+    fn effective_admin_phone(&self) -> Option<String> {
+        if let Some(ref settings) = self.runtime_settings {
+            return settings.whatsapp_snapshot().admin_phone;
+        }
+        self.admin_phone.clone()
     }
 
     pub async fn notify(
@@ -380,7 +735,7 @@ impl AdminNotifier {
         error_detail: &str,
         transport: &dyn WhatsAppTransport,
     ) {
-        let Some(ref admin_phone) = self.admin_phone else {
+        let Some(admin_phone) = self.effective_admin_phone() else {
             tracing::warn!(
                 error_type,
                 "ADMIN_PHONE not configured; skipping admin alert"

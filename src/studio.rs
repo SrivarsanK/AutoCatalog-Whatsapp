@@ -1,0 +1,1236 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::ai::{AiAssistant, AiTestOutcome};
+use crate::catalog::{
+    BUNDLED_SAMPLE_CSV, CatalogError, MAX_CATALOG_ITEMS, Product, ProductInput,
+    export_meta_commerce_csv, export_sheet_csv, fetch_sheet_csv_safe, parse_catalog_csv,
+    validate_product_input,
+};
+use crate::config::{Config, RunMode};
+use crate::http::{AppState, extract_client_ip, verify_token_constant_time};
+use crate::i18n::Lang;
+use crate::rate_limit::{FailurePenaltyLimiter, KeyedLimiter};
+use crate::settings::{
+    AiSettingsPatch, RuntimeSettings, SettingsError, WhatsAppSettingsPatch, validate_phone_number,
+};
+use crate::storage::StorageError;
+use crate::whatsapp::{TransportKind, verify_and_test_send_whatsapp};
+
+const MAX_SETTINGS_BODY_BYTES: usize = 32 * 1024;
+const MAX_PRODUCT_BODY_BYTES: usize = 64 * 1024;
+const MAX_CSV_IMPORT_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Shared runtime services for the Merchant Studio (WhatsApp Setup, Catalog CRUD, AI Assistant).
+pub struct StudioRuntime {
+    pub settings: Arc<RuntimeSettings>,
+    pub ai: Arc<AiAssistant>,
+    pub http_client: reqwest::Client,
+    pub studio_limiter: KeyedLimiter,
+    pub test_action_limiter: KeyedLimiter,
+    pub auth_fail_limiter: FailurePenaltyLimiter,
+}
+
+impl StudioRuntime {
+    pub fn new(
+        settings: Arc<RuntimeSettings>,
+        ai: Arc<AiAssistant>,
+        http_client: reqwest::Client,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            settings,
+            ai,
+            http_client,
+            studio_limiter: KeyedLimiter::per_minute(90),
+            test_action_limiter: KeyedLimiter::per_minute(12),
+            auth_fail_limiter: FailurePenaltyLimiter::per_minute(15),
+        })
+    }
+
+    /// Convenience helper for unit and integration tests constructing `AppState` manually.
+    pub fn for_test(config: &Config, transport_kind: TransportKind) -> Arc<Self> {
+        let client = crate::build_http_client().unwrap_or_else(|_| reqwest::Client::new());
+        let settings = Arc::new(RuntimeSettings::from_config_only(config, transport_kind));
+        let ai = Arc::new(AiAssistant::new(
+            client.clone(),
+            config.gemini_api_base.clone(),
+        ));
+        Self::new(settings, ai, client)
+    }
+}
+
+/// Mount all Studio API routes (WhatsApp Setup, Catalog Manager, AI Assistant).
+pub fn studio_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/studio/status", get(studio_status_handler))
+        .route(
+            "/api/settings/whatsapp",
+            get(get_whatsapp_settings_handler).put(update_whatsapp_settings_handler),
+        )
+        .route("/api/whatsapp/status", get(whatsapp_status_handler))
+        .route(
+            "/api/whatsapp/test-send",
+            post(whatsapp_test_send_handler).layer(DefaultBodyLimit::max(MAX_SETTINGS_BODY_BYTES)),
+        )
+        .route(
+            "/api/catalog/items",
+            get(list_catalog_items_handler)
+                .post(create_catalog_item_handler)
+                .layer(DefaultBodyLimit::max(MAX_PRODUCT_BODY_BYTES)),
+        )
+        .route(
+            "/api/catalog/items/{sku}",
+            put(update_catalog_item_handler)
+                .delete(delete_catalog_item_handler)
+                .layer(DefaultBodyLimit::max(MAX_PRODUCT_BODY_BYTES)),
+        )
+        .route(
+            "/api/catalog/sync-sheet",
+            post(sync_sheet_handler).layer(DefaultBodyLimit::max(MAX_SETTINGS_BODY_BYTES)),
+        )
+        .route(
+            "/api/catalog/import-csv",
+            post(import_csv_handler).layer(DefaultBodyLimit::max(MAX_CSV_IMPORT_BODY_BYTES)),
+        )
+        .route("/api/catalog/export-meta-csv", get(export_meta_csv_handler))
+        .route(
+            "/api/catalog/export-sheet-csv",
+            get(export_sheet_csv_handler),
+        )
+        .route(
+            "/api/settings/ai",
+            get(get_ai_settings_handler)
+                .put(update_ai_settings_handler)
+                .layer(DefaultBodyLimit::max(MAX_SETTINGS_BODY_BYTES)),
+        )
+        .route(
+            "/api/ai/test",
+            post(test_ai_handler).layer(DefaultBodyLimit::max(MAX_SETTINGS_BODY_BYTES)),
+        )
+}
+
+#[derive(Clone, Copy)]
+enum RateBucket {
+    Standard,
+    ExternalTest,
+}
+
+fn extract_admin_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth.strip_prefix("Bearer ")
+    {
+        let trimmed = bearer.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    headers
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn check_csrf_fetch_metadata(headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if !matches!(site, "same-origin" | "none") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Cross-site state-changing request rejected" })),
+            )
+                .into_response());
+        }
+        return Ok(());
+    }
+
+    // Fallback Origin vs Host check for clients that omit Fetch Metadata headers.
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        && let Some(host) = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+    {
+        let origin_host_port = url::Url::parse(origin).ok().and_then(|u| {
+            let h = u.host_str()?.to_ascii_lowercase();
+            Some(match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h,
+            })
+        });
+        if origin_host_port.as_deref() != Some(host.to_ascii_lowercase().as_str()) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Cross-origin state-changing request rejected" })),
+            )
+                .into_response());
+        }
+    }
+
+    Ok(())
+}
+
+fn authorize_studio(
+    state: &AppState,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+    mutating: bool,
+    bucket: RateBucket,
+) -> Result<(), Response> {
+    if mutating {
+        check_csrf_fetch_metadata(headers)?;
+    }
+
+    let client_ip = extract_client_ip(
+        headers,
+        extensions
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|c| c.0),
+        state.config.trust_proxy_headers,
+        state.config.client_ip_header.as_deref(),
+    );
+
+    if let Some(ref expected_token) = state.config.admin_dashboard_token {
+        if state.studio.auth_fail_limiter.is_blocked(&client_ip) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "Too many failed admin authentication attempts. Try again shortly." })),
+            )
+                .into_response());
+        }
+        let provided = extract_admin_token(headers);
+        let ok =
+            provided.is_some_and(|tok| verify_token_constant_time(tok, expected_token.expose()));
+        if !ok {
+            state.studio.auth_fail_limiter.record_failure(&client_ip);
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "Admin dashboard token required",
+                    "auth_required": true
+                })),
+            )
+                .into_response());
+        }
+        state.studio.auth_fail_limiter.record_verified(&client_ip);
+    } else if state.config.run_mode == RunMode::Production {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Configure ADMIN_DASHBOARD_TOKEN to enable Studio admin endpoints in production mode",
+                "auth_required": true
+            })),
+        )
+            .into_response());
+    }
+
+    let allowed = match bucket {
+        RateBucket::Standard => state.studio.studio_limiter.check(&client_ip),
+        RateBucket::ExternalTest => state.studio.test_action_limiter.check(&client_ip),
+    };
+    if !allowed {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Studio rate limit exceeded. Please wait a moment." })),
+        )
+            .into_response());
+    }
+
+    Ok(())
+}
+
+async fn studio_status_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    let auth_required = state.config.admin_dashboard_token.is_some()
+        || state.config.run_mode == RunMode::Production;
+
+    if auth_required
+        && authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard).is_err()
+    {
+        return Json(json!({
+            "auth_required": true,
+            "unlocked": false,
+            "run_mode": state.config.run_mode.as_str(),
+        }))
+        .into_response();
+    }
+
+    let wa = state.studio.settings.whatsapp_masked_view();
+    let ai = state.studio.settings.ai_masked_view();
+    let catalog = state.catalog.health_snapshot().await;
+
+    Json(json!({
+        "auth_required": auth_required,
+        "unlocked": true,
+        "run_mode": state.config.run_mode.as_str(),
+        "shop_name": wa.shop_name,
+        "whatsapp": {
+            "live_mode": wa.live_mode,
+            "effective_transport": wa.effective_transport,
+            "ready_for_live": wa.ready_for_live,
+            "missing_fields": wa.missing_fields,
+            "meta_api_version": wa.meta_api_version,
+            "webhook_path": wa.webhook_path,
+        },
+        "catalog": catalog,
+        "ai": {
+            "enabled": ai.enabled,
+            "active": ai.active,
+            "model": ai.model,
+            "api_key_configured": ai.api_key_configured,
+            "api_key_source": ai.api_key_source,
+        }
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Pillar 1: WhatsApp Cloud API Setup, Status & Live Test Send
+// ---------------------------------------------------------------------------
+
+async fn get_whatsapp_settings_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard)
+    {
+        return resp;
+    }
+    Json(state.studio.settings.whatsapp_masked_view()).into_response()
+}
+
+async fn update_whatsapp_settings_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(patch): Json<WhatsAppSettingsPatch>,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard) {
+        return resp;
+    }
+
+    match state
+        .studio
+        .settings
+        .update_whatsapp(&state.storage, patch)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(SettingsError::Validation(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(SettingsError::Storage(err)) => {
+            tracing::error!(error = %err, "Failed to persist WhatsApp settings");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save WhatsApp settings" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn whatsapp_status_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard)
+    {
+        return resp;
+    }
+
+    let wa = state.studio.settings.whatsapp_masked_view();
+    let pending_messages = state.storage.count_pending_messages().await.ok();
+    let failed_messages = state.storage.count_failed_messages().await.ok();
+    let halted_senders = state.dispatcher.halted_sender_count();
+
+    Json(json!({
+        "live_mode": wa.live_mode,
+        "effective_transport": wa.effective_transport,
+        "ready_for_live": wa.ready_for_live,
+        "missing_fields": wa.missing_fields,
+        "webhook_path": wa.webhook_path,
+        "meta_api_version": wa.meta_api_version,
+        "phone_id": wa.phone_id,
+        "catalog_mode": state.studio.settings.effective_reply_mode().as_str(),
+        "wa_token_configured": wa.wa_token_configured,
+        "app_secret_configured": wa.app_secret_configured,
+        "verify_token_configured": wa.verify_token_configured,
+        "last_test_status": wa.last_test_status,
+        "last_test_at": wa.last_test_at,
+        "inbox": {
+            "pending_messages": pending_messages,
+            "failed_messages": failed_messages,
+            "halted_senders": halted_senders,
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct WhatsAppTestSendRequest {
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    verify_only: bool,
+}
+
+async fn whatsapp_test_send_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<WhatsAppTestSendRequest>,
+) -> Response {
+    if let Err(resp) = authorize_studio(
+        &state,
+        &extensions,
+        &headers,
+        true,
+        RateBucket::ExternalTest,
+    ) {
+        return resp;
+    }
+
+    let snap = state.studio.settings.whatsapp_snapshot();
+    let Some(phone_id) = snap.phone_id.filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Save a Meta WhatsApp Phone Number ID first." })),
+        )
+            .into_response();
+    };
+    let Some(wa_token) = snap.wa_token.filter(|t| !t.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Save a Meta WhatsApp Access Token first." })),
+        )
+            .into_response();
+    };
+
+    let recipient = if req.verify_only || req.to.trim().is_empty() {
+        None
+    } else {
+        match validate_phone_number("to", &req.to) {
+            Ok(digits) => Some(digits),
+            Err(SettingsError::Validation(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid recipient phone number" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let body_text: String = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Hello from AutoCatalog WhatsApp! Your Meta Cloud API v22.0 connection is live.")
+        .chars()
+        .take(512)
+        .collect();
+
+    let report = verify_and_test_send_whatsapp(
+        &state.studio.http_client,
+        &state.config.meta_api_base,
+        &snap.meta_api_version,
+        &phone_id,
+        &wa_token,
+        recipient.as_deref(),
+        &body_text,
+    )
+    .await;
+
+    let _ = state
+        .studio
+        .settings
+        .record_whatsapp_test(&state.storage, report.summary.clone())
+        .await;
+
+    let status = if report.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, Json(report)).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Pillar 2: Catalog Setup, CRUD, Google Sheets Live Sync & Meta CSV Export
+// ---------------------------------------------------------------------------
+
+async fn current_catalog_seed(state: &AppState) -> Vec<Product> {
+    match state.catalog.fetch_catalog().await {
+        Ok(outcome) => (*outcome.products).clone(),
+        Err(_) => parse_catalog_csv(BUNDLED_SAMPLE_CSV).unwrap_or_default(),
+    }
+}
+
+async fn refresh_managed_catalog_cache(state: &AppState) -> Result<Vec<Product>, StorageError> {
+    let items = state.storage.list_catalog_items().await?;
+    let source_label = if state
+        .studio
+        .settings
+        .catalog_snapshot()
+        .sheet_csv_url
+        .is_some()
+    {
+        "google_sheet"
+    } else {
+        "sqlite_managed"
+    };
+    state
+        .catalog
+        .replace_cached_products(items.clone(), source_label)
+        .await;
+    Ok(items)
+}
+
+#[derive(Serialize)]
+struct CatalogItemsResponse {
+    source: &'static str,
+    sheet_csv_url: Option<String>,
+    env_sheet_configured: bool,
+    last_sheet_sync_at: Option<i64>,
+    last_sheet_sync_count: Option<usize>,
+    total_items: usize,
+    items: Vec<Product>,
+}
+
+async fn list_catalog_items_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard)
+    {
+        return resp;
+    }
+
+    let cat_settings = state.studio.settings.catalog_snapshot();
+    match state.catalog.fetch_catalog().await {
+        Ok(outcome) => {
+            let health = state.catalog.health_snapshot().await;
+            Json(CatalogItemsResponse {
+                source: health.source,
+                sheet_csv_url: cat_settings.sheet_csv_url,
+                env_sheet_configured: cat_settings.env_sheet_configured,
+                last_sheet_sync_at: cat_settings.last_sheet_sync_at,
+                last_sheet_sync_count: cat_settings.last_sheet_sync_count,
+                total_items: outcome.products.len(),
+                items: (*outcome.products).clone(),
+            })
+            .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to load catalog items");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Catalog is temporarily unavailable" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn create_catalog_item_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(input): Json<ProductInput>,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard) {
+        return resp;
+    }
+
+    let product = match validate_product_input(input) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let seed = current_catalog_seed(&state).await;
+    if seed.len() >= MAX_CATALOG_ITEMS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Catalog reached maximum limit of {MAX_CATALOG_ITEMS} products")
+            })),
+        )
+            .into_response();
+    }
+
+    match state
+        .storage
+        .create_catalog_item(&product, Some(seed))
+        .await
+    {
+        Ok(()) => match refresh_managed_catalog_cache(&state).await {
+            Ok(items) => (
+                StatusCode::CREATED,
+                Json(json!({
+                    "item": product,
+                    "total_items": items.len()
+                })),
+            )
+                .into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to refresh catalog cache after create");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Saved item but failed to refresh catalog cache" })),
+                )
+                    .into_response()
+            }
+        },
+        Err(StorageError::CatalogFull(max)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Catalog reached maximum limit of {max} products")
+            })),
+        )
+            .into_response(),
+        Err(StorageError::DuplicateSku(sku)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Product SKU `{sku}` already exists") })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to create catalog item");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save product" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn update_catalog_item_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Path(existing_sku): Path<String>,
+    Json(input): Json<ProductInput>,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard) {
+        return resp;
+    }
+
+    let product = match validate_product_input(input) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let seed = current_catalog_seed(&state).await;
+    match state
+        .storage
+        .update_catalog_item(&existing_sku, &product, Some(seed))
+        .await
+    {
+        Ok(()) => match refresh_managed_catalog_cache(&state).await {
+            Ok(items) => Json(json!({
+                "item": product,
+                "total_items": items.len()
+            }))
+            .into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to refresh catalog cache after update");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Updated item but failed to refresh catalog cache" })),
+                )
+                    .into_response()
+            }
+        },
+        Err(StorageError::NotFound(sku)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Product SKU `{sku}` was not found") })),
+        )
+            .into_response(),
+        Err(StorageError::CatalogFull(max)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Catalog reached maximum limit of {max} products")
+            })),
+        )
+            .into_response(),
+        Err(StorageError::DuplicateSku(sku)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Target SKU `{sku}` already exists") })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to update catalog item");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to update product" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn delete_catalog_item_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Path(sku): Path<String>,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard) {
+        return resp;
+    }
+
+    let seed = current_catalog_seed(&state).await;
+    match state.storage.delete_catalog_item(&sku, Some(seed)).await {
+        Ok(()) => match refresh_managed_catalog_cache(&state).await {
+            Ok(items) => Json(json!({
+                "deleted_sku": sku,
+                "total_items": items.len()
+            }))
+            .into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to refresh catalog cache after delete");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Deleted item but failed to refresh catalog cache" })),
+                )
+                    .into_response()
+            }
+        },
+        Err(StorageError::NotFound(missing)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Product SKU `{missing}` was not found") })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to delete catalog item");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to delete product" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncSheetRequest {
+    #[serde(default)]
+    sheet_csv_url: Option<String>,
+}
+
+async fn sync_sheet_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<SyncSheetRequest>,
+) -> Response {
+    if let Err(resp) = authorize_studio(
+        &state,
+        &extensions,
+        &headers,
+        true,
+        RateBucket::ExternalTest,
+    ) {
+        return resp;
+    }
+
+    let requested_url = req
+        .sheet_csv_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (target_url, should_persist_url) = match requested_url {
+        Some(url) => (url, true),
+        None => {
+            match state.studio.settings.catalog_snapshot().sheet_csv_url {
+                Some(saved) => (saved, false),
+                None => match state.config.sheet_csv_url.clone() {
+                    Some(env_url) => (env_url, false),
+                    None => {
+                        return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "Provide a published Google Sheet CSV URL to sync." })),
+                    )
+                        .into_response();
+                    }
+                },
+            }
+        }
+    };
+
+    let products =
+        match fetch_sheet_csv_safe(&target_url, state.config.allow_insecure_sheet_url).await {
+            Ok(items) => items,
+            Err(err @ (CatalogError::UnsafeUrl(_) | CatalogError::Validation(_))) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+            Err(err @ CatalogError::Parse(_)) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+            Err(CatalogError::Fetch(msg)) => {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response();
+            }
+        };
+
+    let normalized_products = normalize_imported_skus(products);
+    let synced_count = match state
+        .storage
+        .replace_all_catalog_items(normalized_products)
+        .await
+    {
+        Ok(n) => n,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to persist synced Google Sheet items");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Fetched Google Sheet but failed to persist items to SQLite" })),
+            )
+                .into_response();
+        }
+    };
+
+    let _ = state
+        .studio
+        .settings
+        .record_sheet_sync(
+            &state.storage,
+            should_persist_url.then_some(target_url),
+            synced_count,
+        )
+        .await;
+
+    let items = refresh_managed_catalog_cache(&state)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Failed to refresh catalog cache after Google Sheet sync");
+            Vec::new()
+        });
+    let snap = state.studio.settings.catalog_snapshot();
+
+    Json(json!({
+        "ok": true,
+        "source": "google_sheet",
+        "synced_count": synced_count,
+        "total_items": items.len(),
+        "sheet_csv_url": snap.sheet_csv_url,
+        "last_sheet_sync_at": snap.last_sheet_sync_at,
+        "items": items
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportCsvRequest {
+    csv: String,
+    #[serde(default = "default_import_mode")]
+    mode: String,
+}
+
+fn default_import_mode() -> String {
+    "replace".to_owned()
+}
+
+async fn import_csv_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<ImportCsvRequest>,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard) {
+        return resp;
+    }
+
+    let parsed = match parse_catalog_csv(&req.csv) {
+        Ok(items) => items,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if parsed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "CSV contained 0 valid product rows" })),
+        )
+            .into_response();
+    }
+    if parsed.len() > MAX_CATALOG_ITEMS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("CSV contains {} rows (max supported: {MAX_CATALOG_ITEMS})", parsed.len())
+            })),
+        )
+            .into_response();
+    }
+
+    let normalized = normalize_imported_skus(parsed);
+    let mode = req.mode.trim().to_ascii_lowercase();
+    let res = if mode == "upsert" {
+        let seed = current_catalog_seed(&state).await;
+        state
+            .storage
+            .upsert_catalog_items(normalized, Some(seed))
+            .await
+    } else {
+        state.storage.replace_all_catalog_items(normalized).await
+    };
+
+    match res {
+        Ok(imported_count) => match refresh_managed_catalog_cache(&state).await {
+            Ok(items) => Json(json!({
+                "ok": true,
+                "mode": if mode == "upsert" { "upsert" } else { "replace" },
+                "imported_count": imported_count,
+                "total_items": items.len(),
+                "items": items
+            }))
+            .into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to refresh catalog cache after CSV import");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Imported CSV but failed to refresh cache" })),
+                )
+                    .into_response()
+            }
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to import CSV into SQLite");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save imported CSV products" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn export_meta_csv_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard)
+    {
+        return resp;
+    }
+
+    let products = match state.catalog.fetch_catalog().await {
+        Ok(outcome) => outcome.products,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Catalog is temporarily unavailable" })),
+            )
+                .into_response();
+        }
+    };
+
+    let brand = state.studio.settings.whatsapp_snapshot().shop_name;
+    let csv_body = match export_meta_commerce_csv(&products, &brand, None) {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to generate Meta Commerce CSV");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to export Meta Commerce CSV" })),
+            )
+                .into_response();
+        }
+    };
+
+    csv_download_response(csv_body, "meta-commerce-catalog.csv")
+}
+
+async fn export_sheet_csv_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard)
+    {
+        return resp;
+    }
+
+    let products = match state.catalog.fetch_catalog().await {
+        Ok(outcome) => outcome.products,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Catalog is temporarily unavailable" })),
+            )
+                .into_response();
+        }
+    };
+
+    let csv_body = match export_sheet_csv(&products) {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to generate AutoCatalog CSV");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to export catalog CSV" })),
+            )
+                .into_response();
+        }
+    };
+
+    csv_download_response(csv_body, "autocatalog-sheet.csv")
+}
+
+fn csv_download_response(body: String, filename: &str) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    resp
+}
+
+fn normalize_imported_skus(products: Vec<Product>) -> Vec<Product> {
+    products
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut p)| {
+            if p.sku.trim().is_empty() {
+                p.sku = format!("SKU-{}", idx + 1);
+            }
+            if p.name.trim().is_empty() {
+                p.name = p.sku.clone();
+            }
+            p
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Pillar 3: Gemini 2.5 Flash AI Sales Assistant Settings & Grounded Test
+// ---------------------------------------------------------------------------
+
+async fn get_ai_settings_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard)
+    {
+        return resp;
+    }
+    Json(state.studio.settings.ai_masked_view()).into_response()
+}
+
+async fn update_ai_settings_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(patch): Json<AiSettingsPatch>,
+) -> Response {
+    if let Err(resp) = authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard) {
+        return resp;
+    }
+
+    match state.studio.settings.update_ai(&state.storage, patch).await {
+        Ok(view) => Json(view).into_response(),
+        Err(SettingsError::Validation(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(SettingsError::Storage(err)) => {
+            tracing::error!(error = %err, "Failed to persist AI settings");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save AI settings" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AiTestRequest {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    lang: Option<Lang>,
+}
+
+async fn test_ai_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<AiTestRequest>,
+) -> Response {
+    if let Err(resp) = authorize_studio(
+        &state,
+        &extensions,
+        &headers,
+        true,
+        RateBucket::ExternalTest,
+    ) {
+        return resp;
+    }
+
+    let ai_cfg = state.studio.settings.ai_snapshot();
+    let Some(api_key) = ai_cfg.api_key.filter(|k| !k.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Configure a Gemini API key (or set GEMINI_API_KEY env var) before testing."
+            })),
+        )
+            .into_response();
+    };
+
+    let query = if req.query.trim().is_empty() {
+        "bhai 500 ke andar gift dikhao".to_owned()
+    } else {
+        req.query.trim().chars().take(120).collect()
+    };
+
+    let products = match state.catalog.fetch_catalog().await {
+        Ok(outcome) => outcome.products,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Catalog unavailable for AI grounding test" })),
+            )
+                .into_response();
+        }
+    };
+
+    let shop_name = state.studio.settings.whatsapp_snapshot().shop_name;
+    let started = Instant::now();
+
+    match state
+        .studio
+        .ai
+        .recommend(
+            &api_key,
+            &ai_cfg.model,
+            &ai_cfg.persona,
+            &shop_name,
+            &query,
+            req.lang.unwrap_or(Lang::En),
+            &products,
+            ai_cfg.max_recommendations,
+        )
+        .await
+    {
+        Ok(grounded) => {
+            let status_note = format!(
+                "Verified {} ({}ms, {} grounded SKUs)",
+                grounded.model,
+                grounded.latency_ms,
+                grounded.products.len()
+            );
+            let _ = state
+                .studio
+                .settings
+                .record_ai_status(&state.storage, status_note)
+                .await;
+
+            Json(AiTestOutcome {
+                ok: true,
+                model: grounded.model,
+                latency_ms: grounded.latency_ms,
+                reply_preview: Some(grounded.intro_message),
+                recommended_skus: grounded.products.into_iter().map(|p| p.sku).collect(),
+                dropped_ungrounded_skus: grounded.dropped_ungrounded_skus,
+                grounded_verified: true,
+                price_check_rewritten: grounded.price_check_rewritten,
+                detected_language: grounded.detected_language,
+                error: None,
+            })
+            .into_response()
+        }
+        Err(err) => {
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let msg = err.to_string();
+            let _ = state
+                .studio
+                .settings
+                .record_ai_status(&state.storage, format!("Test failed: {msg}"))
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(AiTestOutcome {
+                    ok: false,
+                    model: ai_cfg.model,
+                    latency_ms: elapsed,
+                    reply_preview: None,
+                    recommended_skus: Vec::new(),
+                    dropped_ungrounded_skus: Vec::new(),
+                    grounded_verified: false,
+                    price_check_rewritten: false,
+                    detected_language: None,
+                    error: Some(msg),
+                }),
+            )
+                .into_response()
+        }
+    }
+}

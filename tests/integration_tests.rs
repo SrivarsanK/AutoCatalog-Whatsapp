@@ -23,6 +23,7 @@ use autocatalog_whatsapp::http::{
 use autocatalog_whatsapp::i18n::Lang;
 use autocatalog_whatsapp::rate_limit::{FailurePenaltyLimiter, KeyedLimiter};
 use autocatalog_whatsapp::storage::StateStore;
+use autocatalog_whatsapp::studio::StudioRuntime;
 use autocatalog_whatsapp::whatsapp::{
     AdminNotifier, MemoryTransport, MetaCloudTransport, OutboundReply, ReplyMode, TransportKind,
     WhatsAppTransport,
@@ -782,6 +783,7 @@ async fn webhook_routes_enforce_security_ordered_batch_and_idempotent_dedup() {
     let dispatcher =
         WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), transport.clone(), 16);
 
+    let studio = StudioRuntime::for_test(&cfg, TransportKind::MetaCloud);
     let state = AppState {
         config: Arc::new(cfg),
         bot: Arc::clone(&bot),
@@ -790,6 +792,7 @@ async fn webhook_routes_enforce_security_ordered_batch_and_idempotent_dedup() {
         storage,
         transport_kind: TransportKind::MetaCloud,
         dispatcher: dispatcher.clone(),
+        studio,
         webhook_ingress_limiter: KeyedLimiter::per_minute(600),
         webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
         webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),
@@ -989,6 +992,7 @@ async fn simulator_isolates_admin_alerts_and_hides_upstream_sheet_url() {
     let dispatcher =
         WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), live_transport.clone(), 8);
 
+    let studio = StudioRuntime::for_test(&cfg, TransportKind::DryRun);
     let state = AppState {
         config: Arc::new(cfg),
         bot: Arc::clone(&bot),
@@ -997,6 +1001,7 @@ async fn simulator_isolates_admin_alerts_and_hides_upstream_sheet_url() {
         storage,
         transport_kind: TransportKind::DryRun,
         dispatcher,
+        studio,
         webhook_ingress_limiter: KeyedLimiter::per_minute(600),
         webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
         webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),
@@ -1408,6 +1413,7 @@ async fn halted_sender_surfaces_on_health_and_self_heals_in_order_without_restar
         WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), transport.clone(), 4)
             .with_recovery_retry_base(Duration::from_millis(25));
 
+    let studio = StudioRuntime::for_test(&cfg, TransportKind::MetaCloud);
     let state = AppState {
         config: Arc::new(cfg),
         bot: Arc::clone(&bot),
@@ -1416,6 +1422,7 @@ async fn halted_sender_surfaces_on_health_and_self_heals_in_order_without_restar
         storage: storage.clone(),
         transport_kind: TransportKind::MetaCloud,
         dispatcher: dispatcher.clone(),
+        studio,
         webhook_ingress_limiter: KeyedLimiter::per_minute(600),
         webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
         webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),
@@ -1573,6 +1580,7 @@ async fn pre_auth_webhook_protection_throttles_bad_ip_without_blocking_meta_shar
     let dispatcher =
         WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), transport.clone(), 8);
 
+    let studio = StudioRuntime::for_test(&cfg, TransportKind::MetaCloud);
     let state = AppState {
         config: Arc::new(cfg.clone()),
         bot: Arc::clone(&bot),
@@ -1581,6 +1589,7 @@ async fn pre_auth_webhook_protection_throttles_bad_ip_without_blocking_meta_shar
         storage,
         transport_kind: TransportKind::MetaCloud,
         dispatcher: dispatcher.clone(),
+        studio,
         webhook_ingress_limiter: KeyedLimiter::per_minute(cfg.webhook_ingress_rate_limit_per_min),
         webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(
             cfg.webhook_auth_fail_limit_per_min,
@@ -2033,6 +2042,7 @@ async fn failed_deliveries_and_foreign_phone_pending_rows_surface_on_health() {
         1
     );
 
+    let studio = StudioRuntime::for_test(&cfg, TransportKind::MetaCloud);
     let state = AppState {
         config: Arc::new(cfg),
         bot: Arc::clone(&bot),
@@ -2041,6 +2051,7 @@ async fn failed_deliveries_and_foreign_phone_pending_rows_surface_on_health() {
         storage,
         transport_kind: TransportKind::MetaCloud,
         dispatcher,
+        studio,
         webhook_ingress_limiter: KeyedLimiter::per_minute(600),
         webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
         webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),

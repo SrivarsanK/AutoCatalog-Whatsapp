@@ -2,7 +2,7 @@
 
 **Self-hostable, zero-markup Google Sheets to WhatsApp Catalog Bot in a single lean Rust binary.**
 
-Connect a published Google Sheet to Meta's WhatsApp Cloud API (`v22.0`) with instant English, Hindi (`हिंदी`), and Tamil (`தமிழ்`) replies, persistent SQLite state, fail-closed webhook security, and a built-in Interactive Web Simulator you can try in seconds without Meta credentials.
+Connect a published Google Sheet or SQLite catalog to Meta's WhatsApp Cloud API (`v22.0`) with instant English, Hindi (`हिंदी`), Hinglish, Tamil (`தமிழ்`), and Tanglish replies, real **Gemini 2.5 Flash** grounded AI recommendations, persistent SQLite state, fail-closed webhook security, and a built-in **4-Tab Merchant Studio** (Chat Simulator, WhatsApp Setup, Catalog Manager, AI Assistant).
 
 ---
 
@@ -12,7 +12,11 @@ Connect a published Google Sheet to Meta's WhatsApp Cloud API (`v22.0`) with ins
 - **Dual Catalog Reply Mode (No Commerce Manager Required):**
   - **Zero-Setup Card Mode (default when `CATALOG_ID` is blank):** Replies with crisp formatted product cards (name, price, SKU, stock, description, optional image & UPI link) straight from Google Sheets. Go live in 5 minutes without touching Meta Commerce Manager.
   - **Native Meta Catalog Mode (when `CATALOG_ID` is set):** Sends native WhatsApp interactive `product` and `product_list` cards linked to your Commerce Manager catalog.
-- **Built-In Interactive Simulator (`GET /`):** Try English, Hindi, Tamil, price filters (`kurti under 500`), typo-tolerant search (`shrt`), custom CSV pasting, and inspect exact Meta Cloud API `v22.0` JSON payloads right in the browser.
+- **Built-In 4-Tab Merchant Studio (`GET /`):**
+  - **Chat Simulator:** Try English, Hindi, Hinglish, Tamil, and Tanglish queries (`bhai 500 ke andar gift dikhao`, `kurti under 500`, `shrt`, `SKU-105`), inspect exact Meta Cloud API `v22.0` JSON payloads, and verify AI grounding badges.
+  - **WhatsApp Cloud API Setup:** Live Webhook Callback URL with 1-click copy, Meta Developer Console credential form saved masked in SQLite (`merchant_settings`), zero-restart hot-switching between **Simulator Mode** and **Live Meta Cloud API Mode**, and a live **Verify Connection & Send Test WhatsApp Message** tester calling Meta Graph API `v22.0`.
+  - **Catalog Manager:** Connect and live-sync any published **Google Sheet CSV URL** (SSRF-hardened with DNS IP pinning and redirect checks), Add/Edit/Delete products directly in SQLite (`catalog_items`) with instant updates to both the bot and simulator, bulk CSV import, and 1-click **Export Meta Commerce Manager CSV**.
+  - **AI Sales Assistant (Gemini 2.5 Flash):** Configure a Gemini API key (env `GEMINI_API_KEY` or masked in SQLite), model (`gemini-2.5-flash`), and store persona/tone. Customer queries are prompt-injection isolated and strictly post-check verified against live catalog SKUs and prices, with automatic fallback to fast deterministic keyword/price/typo search when disabled or unreachable.
 - **Hardened Single-Binary Rust (`#![forbid(unsafe_code)]`):**
   - Lean ~5 MB binary, <50ms cold start, ~10 MB RAM on free-tier hosting (Render Free, Fly.io, `$3` VPS).
   - Constant-time HMAC-SHA256 (`X-Hub-Signature-256`) and constant-time `VERIFY_TOKEN` verification; fails closed on startup if secrets are missing in production mode.
@@ -102,7 +106,10 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 | `SHOP_NAME` | No | `AutoCatalog Store` | Store title shown in the simulator |
 | `SUPPORT_CONTACT` | No | - | Optional support phone/email shown in localized fallback error messages |
 | `ADMIN_PHONE` | No | - | WhatsApp number for rate-limited (1/min/type) system error alerts |
-| `DB_PATH` | No | `autocatalog.db` | SQLite path for hashed language preferences and `message.id` deduplication |
+| `ADMIN_DASHBOARD_TOKEN` | Prod Studio | - | Optional bearer / `X-Admin-Token` secret protecting Studio admin APIs (required in production mode when `SIMULATOR_ENABLED=true`) |
+| `GEMINI_API_KEY` | No | - | Optional Google Gemini API key for multilingual grounded AI sales recommendations (can also be configured in the AI Assistant tab) |
+| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Allowlisted Gemini model (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`) |
+| `DB_PATH` | No | `autocatalog.db` | SQLite path for hashed language preferences, merchant settings, SQLite catalog items, and `message.id` deduplication |
 | `SENDER_RATE_LIMIT_PER_MIN` | No | `20` | Per-sender WhatsApp message cap per minute |
 | `WEBHOOK_INGRESS_RATE_LIMIT_PER_MIN` | No | `600` | High-ceiling per-IP webhook ingress cap per minute |
 | `WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN` | No | `30` | Per-IP failed webhook auth attempts/min before pre-body `429` block |
@@ -117,10 +124,18 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 
 ## Endpoints
 
-- `GET /` - Embedded Interactive Web Simulator (EN/HI/TA, dual mode, custom CSV)
-- `POST /api/simulate` - Runs simulated customer messages through the production `BotEngine`
+- `GET /` - Embedded 4-Tab Merchant Studio (Chat Simulator, WhatsApp Setup, Catalog Manager, AI Assistant)
+- `POST /api/simulate` - Runs simulated customer messages through the production `BotEngine` (including Gemini AI when active)
 - `GET /api/catalog` - Preview of currently loaded catalog items for the simulator
-- `GET /health` - Readiness check exposing uptime, run mode, and catalog cache age (zero secrets)
+- `GET/PUT /api/settings/whatsapp` - Read masked / save Meta WhatsApp Cloud API settings and hot-switch Simulator vs Live mode
+- `GET /api/whatsapp/status` - Live WhatsApp transport readiness and webhook inbox status
+- `POST /api/whatsapp/test-send` - Verify Meta Graph API credentials and send a live test WhatsApp message
+- `GET/POST /api/catalog/items` & `PUT/DELETE /api/catalog/items/{sku}` - Full SQLite product catalog CRUD
+- `POST /api/catalog/sync-sheet` - SSRF-hardened live Google Sheets CSV fetch, validation, and SQLite sync
+- `POST /api/catalog/import-csv` - Bulk CSV import (`replace` or `upsert`) into SQLite
+- `GET /api/catalog/export-meta-csv` & `GET /api/catalog/export-sheet-csv` - Export Meta Commerce Manager CSV or AutoCatalog Sheets CSV
+- `GET/PUT /api/settings/ai` & `POST /api/ai/test` - Configure and test Gemini 2.5 Flash grounded sales assistant
+- `GET /health` - Readiness check exposing uptime, run mode, effective transport, AI status, inbox health, and catalog cache age (zero secrets)
 - `GET /webhook` - Fail-closed Meta webhook verification handshake (`text/plain`)
 - `POST /webhook` - Fail-closed HMAC-SHA256 verified Meta webhook receiver with immediate `200 OK` ACK
 

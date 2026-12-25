@@ -23,6 +23,7 @@ use crate::config::{Config, RunMode};
 use crate::i18n::Lang;
 use crate::rate_limit::{FailurePenaltyLimiter, KeyedLimiter};
 use crate::storage::{StateStore, normalize_stored_message_body};
+use crate::studio::{StudioRuntime, studio_routes};
 use crate::whatsapp::{
     MemoryTransport, OutboundReply, ReplyMode, TransportKind, WhatsAppTransport,
 };
@@ -1200,6 +1201,7 @@ pub struct AppState {
     pub storage: StateStore,
     pub transport_kind: TransportKind,
     pub dispatcher: WebhookDispatcher,
+    pub studio: Arc<StudioRuntime>,
     pub webhook_ingress_limiter: KeyedLimiter,
     pub webhook_auth_fail_limiter: FailurePenaltyLimiter,
     pub webhook_ingress_semaphore: Arc<Semaphore>,
@@ -1208,7 +1210,7 @@ pub struct AppState {
     pub started_at: Instant,
 }
 
-/// Build the Axum application router with fail-closed webhook security and optional web simulator.
+/// Build the Axum application router with fail-closed webhook security and optional web studio.
 pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new().route("/health", get(health_handler)).route(
         "/webhook",
@@ -1226,7 +1228,8 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/simulate",
                 post(simulate_handler).layer(DefaultBodyLimit::max(MAX_SIMULATOR_BODY_BYTES)),
-            );
+            )
+            .merge(studio_routes());
     }
 
     router
@@ -1281,7 +1284,7 @@ pub fn verify_webhook_signature(
     bool::from(expected.as_slice().ct_eq(&provided_bytes))
 }
 
-fn extract_client_ip(
+pub(crate) fn extract_client_ip(
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
     trust_proxy_headers: bool,
@@ -1330,6 +1333,13 @@ struct WebhookInboxHealth {
 }
 
 #[derive(Serialize)]
+struct AiHealthSummary {
+    enabled: bool,
+    active: bool,
+    model: String,
+}
+
+#[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
@@ -1339,14 +1349,18 @@ struct HealthResponse {
     uptime_secs: u64,
     inbox: WebhookInboxHealth,
     catalog: CatalogHealth,
+    ai: AiHealthSummary,
 }
 
 async fn health_handler(State(state): State<AppState>) -> Response {
     let catalog = state.catalog.health_snapshot().await;
     let halted_senders = state.dispatcher.halted_sender_count();
     let pending_messages = state.storage.count_pending_messages().await.ok();
-    let foreign_pending_messages = if state.transport_kind == TransportKind::MetaCloud
-        && let Some(active_phone_id) = state.config.phone_id.as_deref()
+    let effective_transport = state.studio.settings.effective_transport_kind();
+    let wa_snap = state.studio.settings.whatsapp_snapshot();
+    let ai_snap = state.studio.settings.ai_snapshot();
+    let foreign_pending_messages = if effective_transport == TransportKind::MetaCloud
+        && let Some(active_phone_id) = wa_snap.phone_id.as_deref()
     {
         state
             .storage
@@ -1358,7 +1372,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
     };
     let failed_messages = state.storage.count_failed_messages().await.ok();
     let degraded = (state.config.run_mode == RunMode::Production
-        && state.transport_kind == TransportKind::DryRun
+        && effective_transport == TransportKind::DryRun
         && !state.config.allow_dry_run_transport)
         || halted_senders > 0
         || state.dispatcher.has_startup_recovery_error()
@@ -1377,7 +1391,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             status: if degraded { "degraded" } else { "ok" },
             version: env!("CARGO_PKG_VERSION"),
             mode: state.config.run_mode.as_str(),
-            transport: state.transport_kind.as_str(),
+            transport: effective_transport.as_str(),
             catalog_mode: state.bot.default_reply_mode().as_str(),
             uptime_secs: state.started_at.elapsed().as_secs(),
             inbox: WebhookInboxHealth {
@@ -1388,6 +1402,11 @@ async fn health_handler(State(state): State<AppState>) -> Response {
                 failed_messages,
             },
             catalog,
+            ai: AiHealthSummary {
+                enabled: ai_snap.enabled,
+                active: ai_snap.is_active(),
+                model: ai_snap.model,
+            },
         }),
     )
         .into_response()
@@ -1421,7 +1440,8 @@ async fn verify_webhook_handler(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
 
-    let Some(expected_token) = state.config.verify_token.as_ref() else {
+    let wa_snap = state.studio.settings.whatsapp_snapshot();
+    let Some(expected_token) = wa_snap.verify_token.as_ref() else {
         tracing::warn!("Rejected GET /webhook because VERIFY_TOKEN is not configured");
         state.webhook_auth_fail_limiter.record_failure(&client_ip);
         return StatusCode::FORBIDDEN.into_response();
@@ -1577,7 +1597,8 @@ async fn receive_webhook_handler(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
 
-    let Some(app_secret) = state.config.app_secret.as_ref() else {
+    let wa_snap = state.studio.settings.whatsapp_snapshot();
+    let Some(app_secret) = wa_snap.app_secret.as_ref() else {
         tracing::warn!("Rejected POST /webhook because APP_SECRET is not configured");
         state.webhook_auth_fail_limiter.record_failure(&client_ip);
         return StatusCode::FORBIDDEN.into_response();
@@ -1626,7 +1647,7 @@ async fn receive_webhook_handler(
 
     // Refuse live webhook intake before persisting to SQLite when transport cannot deliver
     // so non-delivery/dry-run instances never take ownership or suppress Meta retries.
-    if state.transport_kind != TransportKind::MetaCloud {
+    if state.studio.settings.effective_transport_kind() != TransportKind::MetaCloud {
         tracing::warn!("Rejected POST /webhook because active transport is dry_run (non-delivery)");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -1651,7 +1672,7 @@ async fn receive_webhook_handler(
         }
     };
 
-    let configured_phone_id = state.config.phone_id.as_deref();
+    let configured_phone_id = wa_snap.phone_id.as_deref();
     let messages = extract_messages(&payload);
     for msg in messages {
         // Enforce destination ownership: when PHONE_ID is configured, only accept events whose
@@ -1787,11 +1808,12 @@ struct CatalogPreviewResponse {
 }
 
 async fn catalog_preview_handler(State(state): State<AppState>) -> Response {
+    let shop_name = state.studio.settings.whatsapp_snapshot().shop_name;
     match state.catalog.fetch_catalog().await {
         Ok(outcome) => {
             let items: Vec<Product> = outcome.products.iter().take(50).cloned().collect();
             Json(CatalogPreviewResponse {
-                shop_name: state.config.shop_name.clone(),
+                shop_name,
                 mode: state.config.run_mode.as_str(),
                 catalog_mode: state.bot.default_reply_mode().as_str(),
                 total_items: outcome.products.len(),
@@ -1835,6 +1857,11 @@ struct SimulateResponse {
     rate_limited: bool,
     matched_count: usize,
     catalog_count: usize,
+    ai_used: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ai_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ai_fallback_reason: Option<String>,
     replies: Vec<SimulatedReplyView>,
 }
 
@@ -1886,9 +1913,10 @@ async fn simulate_handler(
     let mode_override = match req.reply_mode.as_deref() {
         Some("native_meta") => Some(ReplyMode::NativeMeta {
             catalog_id: state
-                .config
+                .studio
+                .settings
+                .whatsapp_snapshot()
                 .catalog_id
-                .clone()
                 .unwrap_or_else(|| "demo_catalog_id".to_owned()),
         }),
         Some("text_card") => Some(ReplyMode::TextCard),
@@ -1943,6 +1971,9 @@ async fn simulate_handler(
         rate_limited: outcome.rate_limited,
         matched_count: outcome.matched_count,
         catalog_count: outcome.catalog_count,
+        ai_used: outcome.ai_used,
+        ai_model: outcome.ai_model,
+        ai_fallback_reason: outcome.ai_fallback_reason,
         replies,
     })
     .into_response()

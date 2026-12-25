@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AutoCatalog WhatsApp Simulator</title>
+  <title>AutoCatalog WhatsApp Studio</title>
   <link rel="stylesheet" href="/assets/simulator.css" />
 </head>
 <body>
@@ -13,98 +13,621 @@
         <span class="brand-mark" aria-hidden="true">AC</span>
         <div>
           <h1 id="shopTitle">AutoCatalog WhatsApp</h1>
-          <p class="subtitle">Google Sheets to Multilingual WhatsApp Catalog Bot (EN / हिंदी / தமிழ்)</p>
+          <p class="subtitle">WhatsApp Cloud API v22.0 &bull; Google Sheets &amp; SQLite Catalog &bull; Gemini 2.5 Flash AI</p>
         </div>
       </div>
-      <div class="status-group">
+      <div class="status-group" aria-label="Live runtime status">
+        <span id="transportBadge" class="badge badge-neutral">Simulator Mode</span>
+        <span id="catalogCountBadge" class="badge badge-neutral">Loading SKUs...</span>
+        <span id="aiStatusBadge" class="badge badge-neutral">AI Off</span>
         <span id="healthBadge" class="badge badge-neutral">Connecting...</span>
-        <span class="badge badge-rust">Single-Binary Rust</span>
       </div>
     </header>
 
-    <main class="workspace">
-      <section class="panel controls-panel" aria-label="Catalog and simulator controls">
-        <div class="control-block">
-          <div class="block-label">Customer Language (persisted in SQLite)</div>
-          <div class="pill-row" role="group" aria-label="Language switcher">
-            <button type="button" class="pill active" data-lang-cmd="english" data-lang="en">English</button>
-            <button type="button" class="pill" data-lang-cmd="hindi" data-lang="hi">हिंदी (Hindi)</button>
-            <button type="button" class="pill" data-lang-cmd="tamil" data-lang="ta">தமிழ் (Tamil)</button>
-          </div>
-        </div>
+    <section id="adminAuthBar" class="auth-banner hidden" aria-label="Admin dashboard authentication">
+      <div class="auth-banner-copy">
+        <strong>Admin Token Required</strong>
+        <span>Enter <code>ADMIN_DASHBOARD_TOKEN</code> to unlock WhatsApp Setup, Catalog Manager, and AI settings.</span>
+      </div>
+      <form id="adminAuthForm" class="auth-banner-form">
+        <input
+          type="password"
+          id="adminTokenInput"
+          autocomplete="off"
+          placeholder="Paste ADMIN_DASHBOARD_TOKEN"
+          aria-label="Admin dashboard token"
+        />
+        <button type="submit" class="btn-primary">Unlock Studio</button>
+        <span id="adminAuthFeedback" class="feedback-line" role="status"></span>
+      </form>
+    </section>
 
-        <div class="control-block">
-          <div class="block-label">WhatsApp Reply Mode</div>
-          <div class="pill-row" role="group" aria-label="Reply mode">
-            <button type="button" class="pill active" data-mode="text_card">Zero-Setup Card Mode</button>
-            <button type="button" class="pill" data-mode="native_meta">Native Meta Catalog</button>
-          </div>
-          <p class="hint">
-            Zero-Setup Card Mode works without Meta Commerce Manager using price, stock &amp; UPI columns straight from Google Sheets.
-          </p>
-        </div>
+    <nav class="studio-nav" role="tablist" aria-label="Studio workspaces">
+      <button type="button" class="studio-tab active" data-studio-tab="simulator" role="tab" aria-selected="true" aria-controls="panelSimulator">
+        <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M3.5 5.5A2.5 2.5 0 0 1 6 3h8a2.5 2.5 0 0 1 2.5 2.5v6A2.5 2.5 0 0 1 14 14H8.5L4.5 17v-3H6A2.5 2.5 0 0 1 3.5 11.5v-6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <span>Chat Simulator</span>
+      </button>
+      <button type="button" class="studio-tab" data-studio-tab="whatsapp" role="tab" aria-selected="false" aria-controls="panelWhatsapp">
+        <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M6.2 3.8h2.2l1 3-1.4 1.3a9.2 9.2 0 0 0 3.9 3.9l1.3-1.4 3 1v2.2a1.6 1.6 0 0 1-1.7 1.6A12.5 12.5 0 0 1 4.6 5.5a1.6 1.6 0 0 1 1.6-1.7Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <span>WhatsApp Setup</span>
+      </button>
+      <button type="button" class="studio-tab" data-studio-tab="catalog" role="tab" aria-selected="false" aria-controls="panelCatalog">
+        <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="3" y="3.5" width="14" height="13" rx="2" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M3 8h14M8.5 8v8.5" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        <span>Catalog Manager</span>
+      </button>
+      <button type="button" class="studio-tab" data-studio-tab="ai" role="tab" aria-selected="false" aria-controls="panelAi">
+        <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M10 2.5 11.9 7.6 17 9.5l-5.1 1.9L10 16.5l-1.9-5.1L3 9.5l5.1-1.9L10 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <span>AI Assistant</span>
+      </button>
+    </nav>
 
-        <div class="control-block">
-          <div class="block-label">Quick Test Queries</div>
-          <div class="chip-grid" id="quickChips">
-            <button type="button" class="chip" data-query="hi">hi (Greeting)</button>
-            <button type="button" class="chip" data-query="all">all (Full catalog)</button>
-            <button type="button" class="chip" data-query="kurti under 500">kurti under 500</button>
-            <button type="button" class="chip" data-query="shrt">shrt (Typo match)</button>
-            <button type="button" class="chip" data-query="basmati">basmati (Single hit)</button>
-            <button type="button" class="chip" data-query="SKU-105">SKU-105 (Exact SKU)</button>
-            <button type="button" class="chip" data-query="xyz">xyz (No match)</button>
-          </div>
-        </div>
-
-        <div class="control-block catalog-block">
-          <div class="tabs" role="tablist">
-            <button type="button" class="tab active" data-tab="browse" role="tab" aria-selected="true">Live Catalog</button>
-            <button type="button" class="tab" data-tab="csv" role="tab" aria-selected="false">Paste Custom CSV</button>
-          </div>
-
-          <div id="tabBrowse" class="tab-pane active">
-            <div class="catalog-meta" id="catalogMeta">Loading catalog...</div>
-            <div class="catalog-list" id="catalogList"></div>
-          </div>
-
-          <div id="tabCsv" class="tab-pane">
-            <label for="customCsvInput" class="hint">
-              Paste your Google Sheet CSV (headers: sku,name,category,description,keywords,price,currency,stock,upi_link). Leave empty to use the server catalog.
-            </label>
-            <textarea id="customCsvInput" rows="8" spellcheck="false" placeholder="sku,name,category,description,keywords,price,currency,stock&#10;TEA-1,Assam Masala Chai 250g,Groceries,Strong CTC tea blend,tea chai assam,240,INR,20"></textarea>
-            <div class="csv-actions">
-              <button type="button" class="btn-secondary" id="clearCsvBtn">Reset to Default Sheet</button>
+    <!-- =================================================================== -->
+    <!-- TAB 1: MULTILINGUAL WHATSAPP CHAT SIMULATOR                         -->
+    <!-- =================================================================== -->
+    <section id="panelSimulator" class="studio-panel active" role="tabpanel">
+      <div class="workspace">
+        <section class="panel controls-panel" aria-label="Catalog and simulator controls">
+          <div class="control-block">
+            <div class="block-label">Customer Language</div>
+            <div class="pill-row" role="group" aria-label="Language switcher">
+              <button type="button" class="pill active" data-lang-cmd="english" data-lang="en">English</button>
+              <button type="button" class="pill" data-lang-cmd="hindi" data-lang="hi">हिंदी (Hindi)</button>
+              <button type="button" class="pill" data-lang-cmd="tamil" data-lang="ta">தமிழ் (Tamil)</button>
             </div>
           </div>
-        </div>
-      </section>
 
-      <section class="panel chat-panel" aria-label="WhatsApp conversation preview">
-        <div class="wa-header">
-          <div class="wa-avatar" aria-hidden="true">S</div>
-          <div class="wa-contact">
-            <strong id="waShopName">AutoCatalog Store</strong>
-            <span id="waStatusLine">WhatsApp Cloud API v22.0 Simulator • EN</span>
+          <div class="control-block">
+            <div class="block-label">WhatsApp Reply Mode</div>
+            <div class="pill-row" role="group" aria-label="Reply mode">
+              <button type="button" class="pill active" data-mode="text_card">Zero-Setup Card Mode</button>
+              <button type="button" class="pill" data-mode="native_meta">Native Meta Catalog</button>
+            </div>
+            <p class="hint">
+              Zero-Setup Card Mode renders price, stock, image, and UPI links straight from your catalog without Commerce Manager.
+            </p>
           </div>
-          <button type="button" class="btn-ghost" id="resetChatBtn">Reset Chat</button>
+
+          <div class="control-block">
+            <div class="block-label">Quick Test Queries</div>
+            <div class="chip-grid" id="quickChips">
+              <button type="button" class="chip" data-query="hi">hi (Greeting)</button>
+              <button type="button" class="chip" data-query="all">all (Full catalog)</button>
+              <button type="button" class="chip" data-query="bhai 500 ke andar gift dikhao">bhai 500 ke andar gift dikhao</button>
+              <button type="button" class="chip" data-query="summer cotton kurta">summer cotton kurta</button>
+              <button type="button" class="chip" data-query="kurti under 500">kurti under 500</button>
+              <button type="button" class="chip" data-query="shrt">shrt (Typo match)</button>
+              <button type="button" class="chip" data-query="SKU-105">SKU-105 (Exact SKU)</button>
+            </div>
+          </div>
+
+          <div class="control-block catalog-block">
+            <div class="tabs" role="tablist">
+              <button type="button" class="tab active" data-tab="browse" role="tab" aria-selected="true">Live Catalog</button>
+              <button type="button" class="tab" data-tab="csv" role="tab" aria-selected="false">Scratch CSV Override</button>
+            </div>
+
+            <div id="tabBrowse" class="tab-pane active">
+              <div class="catalog-meta" id="catalogMeta">Loading catalog...</div>
+              <div class="catalog-list" id="catalogList"></div>
+            </div>
+
+            <div id="tabCsv" class="tab-pane">
+              <label for="customCsvInput" class="hint">
+                Optional one-session CSV override for quick experiments. For permanent edits, use the Catalog Manager tab.
+              </label>
+              <textarea id="customCsvInput" rows="7" spellcheck="false" placeholder="sku,name,category,description,keywords,price,currency,stock&#10;TEA-1,Assam Masala Chai 250g,Groceries,Strong CTC tea blend,tea chai assam,240,INR,20"></textarea>
+              <div class="csv-actions">
+                <button type="button" class="btn-secondary" id="clearCsvBtn">Use Server Catalog</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel chat-panel" aria-label="WhatsApp conversation preview">
+          <div class="wa-header">
+            <div class="wa-avatar" id="waAvatar" aria-hidden="true">A</div>
+            <div class="wa-contact">
+              <strong id="waShopName">AutoCatalog Store</strong>
+              <span id="waStatusLine">WhatsApp Cloud API v22.0 &bull; Zero-Setup Cards &bull; EN</span>
+            </div>
+            <button type="button" class="btn-ghost" id="resetChatBtn">Reset Chat</button>
+          </div>
+
+          <div class="wa-thread" id="chatThread" aria-live="polite"></div>
+
+          <form class="wa-composer" id="chatForm">
+            <input
+              type="text"
+              id="messageInput"
+              autocomplete="off"
+              maxlength="240"
+              placeholder="Ask in English, Hindi, Hinglish, Tamil, or Tanglish (e.g. bhai 500 ke andar gift dikhao)..."
+              aria-label="WhatsApp message"
+            />
+            <button type="submit" class="btn-send" id="sendBtn">Send</button>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: REAL WHATSAPP CLOUD API SETUP & INTEGRATION                  -->
+    <!-- =================================================================== -->
+    <section id="panelWhatsapp" class="studio-panel" role="tabpanel">
+      <div class="grid-two">
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2>Live Transport Mode</h2>
+              <p class="hint">Hot-switch between Simulator dry-run and real Meta WhatsApp Cloud API delivery without restarting.</p>
+            </div>
+            <span id="waLivePill" class="badge badge-neutral">Simulator Mode</span>
+          </div>
+
+          <div class="mode-toggle-row" role="group" aria-label="Transport mode switcher">
+            <button type="button" class="mode-btn active" id="modeSimBtn" data-live-switch="false">
+              <strong>Simulator Mode</strong>
+              <span>Safe dry-run; webhook intake returns 503</span>
+            </button>
+            <button type="button" class="mode-btn" id="modeLiveBtn" data-live-switch="true">
+              <strong>Live Meta Cloud API</strong>
+              <span>Verifies HMAC &amp; sends real WhatsApp replies</span>
+            </button>
+          </div>
+
+          <div class="checklist-row" id="waReadinessList" aria-label="Live mode prerequisites"></div>
+          <p id="waPersistenceNote" class="notice-banner hidden"></p>
+          <p id="waModeFeedback" class="feedback-line" role="status"></p>
+        </article>
+
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2>Webhook Callback URL</h2>
+              <p class="hint">Paste this exact HTTPS URL into Meta Developers &rarr; WhatsApp &rarr; Configuration &rarr; Webhook.</p>
+            </div>
+            <span class="badge badge-ok">HMAC-SHA256</span>
+          </div>
+
+          <div class="copy-field">
+            <input type="text" id="webhookUrlInput" readonly aria-label="Live Webhook Callback URL" />
+            <button type="button" class="btn-primary" id="copyWebhookBtn">Copy URL</button>
+          </div>
+
+          <ol class="setup-steps">
+            <li>In <strong>Meta App Dashboard</strong>, open <strong>WhatsApp &rarr; Configuration</strong> and click <strong>Edit</strong> under Webhook.</li>
+            <li>Paste the Callback URL above and the exact <strong>Verify Token</strong> you save below, then click <strong>Verify and Save</strong>.</li>
+            <li>Subscribe to the <code>messages</code> field and switch transport to <strong>Live Meta Cloud API</strong>.</li>
+          </ol>
+        </article>
+      </div>
+
+      <div class="grid-two">
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2>Meta Developer Console Credentials</h2>
+              <p class="hint">Stored in SQLite <code>merchant_settings</code>. Secrets are masked on read and never echoed back.</p>
+            </div>
+          </div>
+
+          <form id="waSettingsForm" class="stack-form">
+            <div class="form-row-two">
+              <div class="field">
+                <label for="waPhoneId">Phone Number ID</label>
+                <input type="text" id="waPhoneId" autocomplete="off" placeholder="e.g. 109876543210987" />
+              </div>
+              <div class="field">
+                <label for="waApiVersion">Graph API Version</label>
+                <input type="text" id="waApiVersion" autocomplete="off" value="v22.0" placeholder="v22.0" />
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="waToken">WhatsApp Access Token (System User)</label>
+                <span class="secret-status" id="waTokenStatus">Not set</span>
+              </div>
+              <div class="secret-input-row">
+                <input type="password" id="waToken" autocomplete="new-password" placeholder="Leave blank to keep existing token" />
+                <button type="button" class="btn-secondary btn-compact" id="clearWaTokenBtn">Clear</button>
+              </div>
+            </div>
+
+            <div class="form-row-two">
+              <div class="field">
+                <div class="label-row">
+                  <label for="waAppSecret">Meta App Secret</label>
+                  <span class="secret-status" id="waAppSecretStatus">Not set</span>
+                </div>
+                <div class="secret-input-row">
+                  <input type="password" id="waAppSecret" autocomplete="new-password" placeholder="App Settings &gt; Basic" />
+                  <button type="button" class="btn-secondary btn-compact" id="clearAppSecretBtn">Clear</button>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="label-row">
+                  <label for="waVerifyToken">Webhook Verify Token</label>
+                  <span class="secret-status" id="waVerifyTokenStatus">Not set</span>
+                </div>
+                <div class="secret-input-row">
+                  <input type="password" id="waVerifyToken" autocomplete="new-password" placeholder="Custom shared secret" />
+                  <button type="button" class="btn-secondary btn-compact" id="clearVerifyTokenBtn">Clear</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-row-two">
+              <div class="field">
+                <label for="waCatalogId">Meta Commerce Catalog ID <span class="opt">(optional)</span></label>
+                <input type="text" id="waCatalogId" autocomplete="off" placeholder="Blank = Zero-Setup Card Mode" />
+              </div>
+              <div class="field">
+                <label for="waShopNameInput">Store Display Name</label>
+                <input type="text" id="waShopNameInput" autocomplete="off" placeholder="AutoCatalog Store" />
+              </div>
+            </div>
+
+            <div class="form-row-two">
+              <div class="field">
+                <label for="waSupportContact">Support Contact <span class="opt">(optional)</span></label>
+                <input type="text" id="waSupportContact" autocomplete="off" placeholder="+91-98765-43210" />
+              </div>
+              <div class="field">
+                <label for="waAdminPhone">Admin Alert WhatsApp <span class="opt">(optional)</span></label>
+                <input type="text" id="waAdminPhone" autocomplete="off" placeholder="919876543210" />
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn-primary" id="saveWaSettingsBtn">Save WhatsApp Settings</button>
+              <span id="waSaveFeedback" class="feedback-line" role="status"></span>
+            </div>
+          </form>
+        </article>
+
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2>Verify Connection &amp; Send Test Message</h2>
+              <p class="hint">Calls Meta Graph API directly using your saved Phone Number ID and Access Token.</p>
+            </div>
+          </div>
+
+          <form id="waTestSendForm" class="stack-form">
+            <div class="field">
+              <label for="waTestRecipient">Recipient WhatsApp Number (with country code)</label>
+              <input type="text" id="waTestRecipient" autocomplete="off" placeholder="e.g. 919876543210" />
+            </div>
+
+            <div class="field">
+              <label for="waTestMessage">Test Message</label>
+              <textarea id="waTestMessage" rows="3">Hello from AutoCatalog WhatsApp! Your Meta Cloud API v22.0 connection is verified and ready.</textarea>
+            </div>
+
+            <div class="form-actions">
+              <button type="button" class="btn-secondary" id="waVerifyOnlyBtn">Verify Credentials Only</button>
+              <button type="submit" class="btn-primary" id="waTestSendBtn">Verify &amp; Send Test Message</button>
+            </div>
+          </form>
+
+          <div id="waLastTestMeta" class="hint"></div>
+          <div id="waTestResultBox" class="result-box hidden" aria-live="polite">
+            <div class="result-head">
+              <strong id="waTestResultTitle">Test Result</strong>
+              <span id="waTestResultStatus" class="badge badge-neutral">Idle</span>
+            </div>
+            <p id="waTestResultSummary" class="result-summary"></p>
+            <pre id="waTestResultJson" class="code-pre"></pre>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: INTERACTIVE CATALOG SETUP, CRUD & GOOGLE SHEETS MANAGER      -->
+    <!-- =================================================================== -->
+    <section id="panelCatalog" class="studio-panel" role="tabpanel">
+      <article class="panel card-pad">
+        <div class="card-head">
+          <div>
+            <h2>Google Sheets Live Sync &amp; CSV Tools</h2>
+            <p class="hint">Connect any published Google Sheet CSV URL (<code>File &rarr; Share &rarr; Publish to web &rarr; CSV</code>), import CSV, or export directly for Meta Commerce Manager.</p>
+          </div>
+          <span id="catalogSourceBadge" class="badge badge-neutral">Bundled Sample</span>
         </div>
 
-        <div class="wa-thread" id="chatThread" aria-live="polite"></div>
-
-        <form class="wa-composer" id="chatForm">
+        <form id="sheetSyncForm" class="sheet-sync-row">
           <input
-            type="text"
-            id="messageInput"
+            type="url"
+            id="sheetUrlInput"
             autocomplete="off"
-            maxlength="120"
-            placeholder="Type a message (e.g. kurti under 500, all, hindi, தமிழ்)..."
-            aria-label="WhatsApp message"
+            placeholder="https://docs.google.com/spreadsheets/d/e/.../pub?output=csv"
+            aria-label="Published Google Sheet CSV URL"
           />
-          <button type="submit" class="btn-send" id="sendBtn">Send</button>
+          <button type="submit" class="btn-primary" id="syncSheetBtn">Connect &amp; Sync Sheet</button>
+          <button type="button" class="btn-secondary" id="refreshSheetBtn">Refresh Sheet</button>
         </form>
-      </section>
-    </main>
+
+        <div class="toolbar-row">
+          <div class="toolbar-actions">
+            <button type="button" class="btn-secondary" id="toggleCsvImportBtn">Import CSV</button>
+            <button type="button" class="btn-secondary" id="exportMetaCsvBtn">Export Meta Commerce CSV</button>
+            <button type="button" class="btn-secondary" id="exportSheetCsvBtn">Export Sheets CSV</button>
+          </div>
+          <span id="sheetSyncFeedback" class="feedback-line" role="status"></span>
+        </div>
+
+        <div id="csvImportDrawer" class="import-drawer hidden">
+          <div class="import-drawer-head">
+            <strong>Bulk Import CSV into SQLite Catalog</strong>
+            <div class="import-controls">
+              <label class="file-btn">
+                <span>Upload .csv File</span>
+                <input type="file" id="csvFileInput" accept=".csv,text/csv" />
+              </label>
+              <select id="csvImportMode" aria-label="Import mode">
+                <option value="replace">Replace entire catalog</option>
+                <option value="upsert">Merge / Upsert by SKU</option>
+              </select>
+            </div>
+          </div>
+          <textarea id="bulkCsvTextarea" rows="6" spellcheck="false" placeholder="sku,name,category,description,keywords,price,currency,stock,image_url,upi_link"></textarea>
+          <div class="form-actions">
+            <button type="button" class="btn-primary" id="runCsvImportBtn">Import Products</button>
+            <button type="button" class="btn-secondary" id="cancelCsvImportBtn">Close</button>
+            <span id="csvImportFeedback" class="feedback-line" role="status"></span>
+          </div>
+        </div>
+      </article>
+
+      <div class="catalog-studio-grid">
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2>Product Inventory</h2>
+              <p class="hint" id="catalogTableMeta">Loading inventory...</p>
+            </div>
+            <input
+              type="search"
+              id="catalogFilterInput"
+              class="filter-input"
+              placeholder="Filter SKU, name, category..."
+              aria-label="Filter products"
+            />
+          </div>
+
+          <div class="table-wrap">
+            <table class="inventory-table">
+              <thead>
+                <tr>
+                  <th>SKU</th>
+                  <th>Product</th>
+                  <th class="num">Price</th>
+                  <th class="num">Stock</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="inventoryTableBody"></tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2 id="productFormTitle">Add New Product</h2>
+              <p class="hint">Updates SQLite immediately for both live WhatsApp replies and the Simulator.</p>
+            </div>
+            <button type="button" class="btn-secondary btn-compact hidden" id="cancelEditProductBtn">New Item</button>
+          </div>
+
+          <form id="productEditorForm" class="stack-form">
+            <input type="hidden" id="editingOriginalSku" value="" />
+
+            <div class="form-row-two">
+              <div class="field">
+                <label for="prodSku">SKU *</label>
+                <input type="text" id="prodSku" required maxlength="64" placeholder="SKU-201" />
+              </div>
+              <div class="field">
+                <label for="prodCategory">Category</label>
+                <input type="text" id="prodCategory" maxlength="80" placeholder="Apparel, Groceries..." />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="prodName">Product Name *</label>
+              <input type="text" id="prodName" required maxlength="140" placeholder="Handloom Cotton Kurta" />
+            </div>
+
+            <div class="form-row-three">
+              <div class="field">
+                <label for="prodPrice">Price</label>
+                <input type="number" id="prodPrice" min="0" step="0.01" placeholder="499" />
+              </div>
+              <div class="field">
+                <label for="prodCurrency">Currency</label>
+                <input type="text" id="prodCurrency" maxlength="8" value="INR" placeholder="INR" />
+              </div>
+              <div class="field">
+                <label for="prodStock">Stock Qty</label>
+                <input type="number" id="prodStock" min="0" step="1" placeholder="25" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="prodKeywords">Search Keywords <span class="opt">(EN, Hinglish, Tanglish)</span></label>
+              <input type="text" id="prodKeywords" maxlength="300" placeholder="kurta kurti summer cotton gift ethnic" />
+            </div>
+
+            <div class="field">
+              <label for="prodDescription">Description</label>
+              <textarea id="prodDescription" rows="3" maxlength="1000" placeholder="Short customer-facing product details"></textarea>
+            </div>
+
+            <div class="field">
+              <label for="prodImageUrl">Product Image URL <span class="opt">(https://)</span></label>
+              <input type="url" id="prodImageUrl" placeholder="https://example.com/product.jpg" />
+            </div>
+
+            <div class="field">
+              <label for="prodUpiLink">UPI / Payment Link <span class="opt">(upi:// or https://)</span></label>
+              <input type="text" id="prodUpiLink" placeholder="upi://pay?pa=store@upi&amp;pn=MyStore&amp;am=499&amp;cu=INR" />
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn-primary" id="saveProductBtn">Add Product</button>
+              <span id="productSaveFeedback" class="feedback-line" role="status"></span>
+            </div>
+          </form>
+        </article>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 4: REAL GEMINI 2.5 FLASH AI SALES ASSISTANT                     -->
+    <!-- =================================================================== -->
+    <section id="panelAi" class="studio-panel" role="tabpanel">
+      <div class="grid-two">
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2>Gemini AI Sales Assistant</h2>
+              <p class="hint">Understands natural multilingual queries (English, Hindi, Hinglish, Tamil, Tanglish) grounded strictly in your live catalog.</p>
+            </div>
+            <span id="aiConfigPill" class="badge badge-neutral">Disabled</span>
+          </div>
+
+          <form id="aiSettingsForm" class="stack-form">
+            <label class="switch-row" for="aiEnabledToggle">
+              <div>
+                <strong>Enable AI Conversational Assistant</strong>
+                <span class="hint">When disabled or unreachable, bot falls back automatically to instant keyword/price/typo search.</span>
+              </div>
+              <input type="checkbox" id="aiEnabledToggle" class="toggle-input" />
+            </label>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="aiApiKeyInput">Gemini API Key</label>
+                <span class="secret-status" id="aiKeyStatus">Not set</span>
+              </div>
+              <div class="secret-input-row">
+                <input type="password" id="aiApiKeyInput" autocomplete="new-password" placeholder="Paste Gemini API key (or set GEMINI_API_KEY env var)" />
+                <button type="button" class="btn-secondary btn-compact" id="clearAiKeyBtn">Clear Key</button>
+              </div>
+              <p class="hint">Sent via <code>x-goog-api-key</code> header over HTTPS (never placed in URLs or logged).</p>
+            </div>
+
+            <div class="form-row-two">
+              <div class="field">
+                <label for="aiModelSelect">Gemini Model</label>
+                <select id="aiModelSelect">
+                  <option value="gemini-2.5-flash">gemini-2.5-flash (Recommended)</option>
+                  <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Economy)</option>
+                  <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="aiMaxRecsSelect">Max Products per Reply</label>
+                <select id="aiMaxRecsSelect">
+                  <option value="2">2 items</option>
+                  <option value="3">3 items</option>
+                  <option value="4" selected>4 items</option>
+                  <option value="5">5 items</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="aiPersonaInput">Store Persona &amp; Multilingual Tone</label>
+              <textarea id="aiPersonaInput" rows="4" maxlength="400"></textarea>
+              <div class="chip-grid">
+                <button type="button" class="chip" data-persona-preset="Warm neighborhood Indian store assistant. Reply concisely in EN, Hindi, Hinglish, Tamil, or Tanglish with clear INR budgets and friendly suggestions.">Indian Retail &amp; Kirana</button>
+                <button type="button" class="chip" data-persona-preset="Helpful ethnic apparel stylist for a Jaipur &amp; Kanchipuram boutique. Suggest fabrics, festive pairings, and exact in-stock SKUs concisely.">Ethnic Boutique</button>
+                <button type="button" class="chip" data-persona-preset="Direct, crisp B2B wholesale catalog assistant. Highlight exact stock availability, prices, and SKUs with minimal fluff.">Concise Wholesale</button>
+              </div>
+            </div>
+
+            <div class="guardrails-box">
+              <strong>Active Grounding &amp; Safety Checks</strong>
+              <ul>
+                <li>System instructions isolated from untrusted customer text via XML delimiters.</li>
+                <li>Post-check drops any SKU not present in your live SQLite/Sheet catalog.</li>
+                <li>Price guard catches invented currency figures and attaches server-verified product cards.</li>
+              </ul>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn-primary" id="saveAiSettingsBtn">Save AI Settings</button>
+              <span id="aiSaveFeedback" class="feedback-line" role="status"></span>
+            </div>
+          </form>
+        </article>
+
+        <article class="panel card-pad">
+          <div class="card-head">
+            <div>
+              <h2>Grounded RAG Test Playground</h2>
+              <p class="hint">Test multilingual prompts live against Gemini 2.5 Flash and inspect grounding verification.</p>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-label">Multilingual Sample Prompts</div>
+            <div class="chip-grid">
+              <button type="button" class="chip" data-ai-probe="bhai 500 ke andar gift dikhao">bhai 500 ke andar gift dikhao</button>
+              <button type="button" class="chip" data-ai-probe="summer cotton kurta">summer cotton kurta</button>
+              <button type="button" class="chip" data-ai-probe="enakku 400 kulla filter coffee venum">enakku 400 kulla filter coffee venum</button>
+              <button type="button" class="chip" data-ai-probe="pooja items under 400">pooja items under 400</button>
+            </div>
+          </div>
+
+          <form id="aiTestForm" class="stack-form">
+            <div class="form-row-two">
+              <div class="field">
+                <label for="aiTestQuery">Customer Query</label>
+                <input type="text" id="aiTestQuery" maxlength="120" value="bhai 500 ke andar gift dikhao" />
+              </div>
+              <div class="field">
+                <label for="aiTestLang">Fallback Language</label>
+                <select id="aiTestLang">
+                  <option value="en">English (en)</option>
+                  <option value="hi">Hindi (hi)</option>
+                  <option value="ta">Tamil (ta)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn-primary" id="runAiTestBtn">Run Grounded AI Test</button>
+              <span id="aiLastStatusNote" class="hint"></span>
+            </div>
+          </form>
+
+          <div id="aiTestResultBox" class="result-box hidden" aria-live="polite">
+            <div class="result-head">
+              <strong id="aiTestResultTitle">AI Grounding Check</strong>
+              <span id="aiTestResultBadge" class="badge badge-neutral">Idle</span>
+            </div>
+            <p id="aiTestReplyPreview" class="result-summary"></p>
+            <div id="aiTestSkuChips" class="chip-grid"></div>
+            <pre id="aiTestResultJson" class="code-pre"></pre>
+          </div>
+        </article>
+      </div>
+    </section>
   </div>
 
   <script src="/assets/simulator.js" defer></script>

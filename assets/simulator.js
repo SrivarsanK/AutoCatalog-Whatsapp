@@ -5,13 +5,34 @@
     sessionId: `web-${Math.random().toString(36).slice(2, 10)}`,
     replyMode: "text_card",
     lang: "en",
+    adminToken: "",
+    activeTab: "simulator",
+    inventory: [],
+    pendingDeleteSku: null,
+    clearFlags: {
+      waToken: false,
+      appSecret: false,
+      verifyToken: false,
+      aiKey: false,
+    },
+    aiActive: false,
+    aiModel: "gemini-2.5-flash",
   };
 
   const els = {
     shopTitle: document.getElementById("shopTitle"),
     waShopName: document.getElementById("waShopName"),
+    waAvatar: document.getElementById("waAvatar"),
     waStatusLine: document.getElementById("waStatusLine"),
+    transportBadge: document.getElementById("transportBadge"),
+    catalogCountBadge: document.getElementById("catalogCountBadge"),
+    aiStatusBadge: document.getElementById("aiStatusBadge"),
     healthBadge: document.getElementById("healthBadge"),
+    adminAuthBar: document.getElementById("adminAuthBar"),
+    adminAuthForm: document.getElementById("adminAuthForm"),
+    adminTokenInput: document.getElementById("adminTokenInput"),
+
+    // Simulator
     catalogMeta: document.getElementById("catalogMeta"),
     catalogList: document.getElementById("catalogList"),
     customCsvInput: document.getElementById("customCsvInput"),
@@ -21,11 +42,143 @@
     messageInput: document.getElementById("messageInput"),
     sendBtn: document.getElementById("sendBtn"),
     resetChatBtn: document.getElementById("resetChatBtn"),
+
+    // WhatsApp Setup
+    waLivePill: document.getElementById("waLivePill"),
+    modeSimBtn: document.getElementById("modeSimBtn"),
+    modeLiveBtn: document.getElementById("modeLiveBtn"),
+    waReadinessList: document.getElementById("waReadinessList"),
+    waPersistenceNote: document.getElementById("waPersistenceNote"),
+    waModeFeedback: document.getElementById("waModeFeedback"),
+    webhookUrlInput: document.getElementById("webhookUrlInput"),
+    copyWebhookBtn: document.getElementById("copyWebhookBtn"),
+    waSettingsForm: document.getElementById("waSettingsForm"),
+    waPhoneId: document.getElementById("waPhoneId"),
+    waApiVersion: document.getElementById("waApiVersion"),
+    waToken: document.getElementById("waToken"),
+    waTokenStatus: document.getElementById("waTokenStatus"),
+    clearWaTokenBtn: document.getElementById("clearWaTokenBtn"),
+    waAppSecret: document.getElementById("waAppSecret"),
+    waAppSecretStatus: document.getElementById("waAppSecretStatus"),
+    clearAppSecretBtn: document.getElementById("clearAppSecretBtn"),
+    waVerifyToken: document.getElementById("waVerifyToken"),
+    waVerifyTokenStatus: document.getElementById("waVerifyTokenStatus"),
+    clearVerifyTokenBtn: document.getElementById("clearVerifyTokenBtn"),
+    waCatalogId: document.getElementById("waCatalogId"),
+    waShopNameInput: document.getElementById("waShopNameInput"),
+    waSupportContact: document.getElementById("waSupportContact"),
+    waAdminPhone: document.getElementById("waAdminPhone"),
+    saveWaSettingsBtn: document.getElementById("saveWaSettingsBtn"),
+    waSaveFeedback: document.getElementById("waSaveFeedback"),
+    waTestSendForm: document.getElementById("waTestSendForm"),
+    waTestRecipient: document.getElementById("waTestRecipient"),
+    waTestMessage: document.getElementById("waTestMessage"),
+    waVerifyOnlyBtn: document.getElementById("waVerifyOnlyBtn"),
+    waTestSendBtn: document.getElementById("waTestSendBtn"),
+    waLastTestMeta: document.getElementById("waLastTestMeta"),
+    waTestResultBox: document.getElementById("waTestResultBox"),
+    waTestResultTitle: document.getElementById("waTestResultTitle"),
+    waTestResultStatus: document.getElementById("waTestResultStatus"),
+    waTestResultSummary: document.getElementById("waTestResultSummary"),
+    waTestResultJson: document.getElementById("waTestResultJson"),
+
+    // Catalog Manager
+    catalogSourceBadge: document.getElementById("catalogSourceBadge"),
+    sheetSyncForm: document.getElementById("sheetSyncForm"),
+    sheetUrlInput: document.getElementById("sheetUrlInput"),
+    syncSheetBtn: document.getElementById("syncSheetBtn"),
+    refreshSheetBtn: document.getElementById("refreshSheetBtn"),
+    sheetSyncFeedback: document.getElementById("sheetSyncFeedback"),
+    toggleCsvImportBtn: document.getElementById("toggleCsvImportBtn"),
+    exportMetaCsvBtn: document.getElementById("exportMetaCsvBtn"),
+    exportSheetCsvBtn: document.getElementById("exportSheetCsvBtn"),
+    csvImportDrawer: document.getElementById("csvImportDrawer"),
+    csvFileInput: document.getElementById("csvFileInput"),
+    csvImportMode: document.getElementById("csvImportMode"),
+    bulkCsvTextarea: document.getElementById("bulkCsvTextarea"),
+    runCsvImportBtn: document.getElementById("runCsvImportBtn"),
+    cancelCsvImportBtn: document.getElementById("cancelCsvImportBtn"),
+    csvImportFeedback: document.getElementById("csvImportFeedback"),
+    catalogTableMeta: document.getElementById("catalogTableMeta"),
+    catalogFilterInput: document.getElementById("catalogFilterInput"),
+    inventoryTableBody: document.getElementById("inventoryTableBody"),
+    productFormTitle: document.getElementById("productFormTitle"),
+    cancelEditProductBtn: document.getElementById("cancelEditProductBtn"),
+    productEditorForm: document.getElementById("productEditorForm"),
+    editingOriginalSku: document.getElementById("editingOriginalSku"),
+    prodSku: document.getElementById("prodSku"),
+    prodCategory: document.getElementById("prodCategory"),
+    prodName: document.getElementById("prodName"),
+    prodPrice: document.getElementById("prodPrice"),
+    prodCurrency: document.getElementById("prodCurrency"),
+    prodStock: document.getElementById("prodStock"),
+    prodKeywords: document.getElementById("prodKeywords"),
+    prodDescription: document.getElementById("prodDescription"),
+    prodImageUrl: document.getElementById("prodImageUrl"),
+    prodUpiLink: document.getElementById("prodUpiLink"),
+    saveProductBtn: document.getElementById("saveProductBtn"),
+    productSaveFeedback: document.getElementById("productSaveFeedback"),
+
+    // AI Assistant
+    aiConfigPill: document.getElementById("aiConfigPill"),
+    aiSettingsForm: document.getElementById("aiSettingsForm"),
+    aiEnabledToggle: document.getElementById("aiEnabledToggle"),
+    aiApiKeyInput: document.getElementById("aiApiKeyInput"),
+    aiKeyStatus: document.getElementById("aiKeyStatus"),
+    clearAiKeyBtn: document.getElementById("clearAiKeyBtn"),
+    aiModelSelect: document.getElementById("aiModelSelect"),
+    aiMaxRecsSelect: document.getElementById("aiMaxRecsSelect"),
+    aiPersonaInput: document.getElementById("aiPersonaInput"),
+    saveAiSettingsBtn: document.getElementById("saveAiSettingsBtn"),
+    aiSaveFeedback: document.getElementById("aiSaveFeedback"),
+    aiTestForm: document.getElementById("aiTestForm"),
+    aiTestQuery: document.getElementById("aiTestQuery"),
+    aiTestLang: document.getElementById("aiTestLang"),
+    runAiTestBtn: document.getElementById("runAiTestBtn"),
+    aiLastStatusNote: document.getElementById("aiLastStatusNote"),
+    aiTestResultBox: document.getElementById("aiTestResultBox"),
+    aiTestResultTitle: document.getElementById("aiTestResultTitle"),
+    aiTestResultBadge: document.getElementById("aiTestResultBadge"),
+    aiTestReplyPreview: document.getElementById("aiTestReplyPreview"),
+    aiTestSkuChips: document.getElementById("aiTestSkuChips"),
+    aiTestResultJson: document.getElementById("aiTestResultJson"),
   };
+
+  function apiHeaders(extra = {}) {
+    const headers = Object.assign({ Accept: "application/json" }, extra);
+    if (state.adminToken) {
+      headers["X-Admin-Token"] = state.adminToken;
+    }
+    return headers;
+  }
+
+  async function apiJson(url, options = {}) {
+    const opts = Object.assign({}, options);
+    opts.headers = apiHeaders(options.headers || {});
+    const response = await fetch(url, opts);
+    let data = {};
+    try {
+      data = await response.json();
+    } catch (_err) {
+      data = {};
+    }
+    if (response.status === 401 || (response.status === 403 && data.auth_required)) {
+      els.adminAuthBar.classList.remove("hidden");
+    }
+    return { ok: response.ok, status: response.status, data };
+  }
+
+  function setFeedback(el, message, kind = "") {
+    if (!el) return;
+    el.textContent = message || "";
+    el.className = "feedback-line";
+    if (kind === "ok") el.classList.add("ok");
+    if (kind === "err") el.classList.add("err");
+  }
 
   function formatProductPrice(price, currency) {
     if (price == null || !Number.isFinite(Number(price))) {
-      return "Catalog";
+      return "—";
     }
     const num = Number(price);
     const code = String(currency || "INR").trim().toUpperCase();
@@ -41,10 +194,82 @@
     const symbol = Object.prototype.hasOwnProperty.call(symbolMap, code)
       ? symbolMap[code]
       : `${code} `;
-    const formatted = Math.abs(num - Math.round(num)) < 1e-6 ? String(Math.round(num)) : num.toFixed(2);
+    const formatted =
+      Math.abs(num - Math.round(num)) < 1e-6 ? String(Math.round(num)) : num.toFixed(2);
     return `${symbol}${formatted}`;
   }
 
+  function formatTimestamp(unixSecs) {
+    if (!unixSecs) return "";
+    try {
+      return new Date(Number(unixSecs) * 1000).toLocaleString();
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function formatSourceLabel(source) {
+    switch (source) {
+      case "google_sheet":
+        return "Google Sheet";
+      case "sqlite_managed":
+        return "SQLite Catalog";
+      case "remote_csv":
+        return "Remote CSV";
+      default:
+        return "Bundled Sample";
+    }
+  }
+
+  function updateShopBranding(shopName) {
+    const clean = (shopName || "AutoCatalog Store").trim();
+    els.shopTitle.textContent = clean;
+    els.waShopName.textContent = clean;
+    els.waAvatar.textContent = clean.slice(0, 1).toUpperCase() || "A";
+  }
+
+  function updateStatusLine() {
+    const modeLabel =
+      state.replyMode === "native_meta" ? "Native Meta Catalog" : "Zero-Setup Cards";
+    const aiLabel = state.aiActive ? `AI: ${state.aiModel}` : "Keyword Search";
+    els.waStatusLine.textContent = `WhatsApp Cloud API v22.0 • ${modeLabel} • ${state.lang.toUpperCase()} • ${aiLabel}`;
+
+    document.querySelectorAll("[data-lang]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-lang") === state.lang);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab Switching
+  // -------------------------------------------------------------------------
+  function switchStudioTab(target) {
+    state.activeTab = target;
+    document.querySelectorAll("[data-studio-tab]").forEach((btn) => {
+      const active = btn.getAttribute("data-studio-tab") === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    const panels = {
+      simulator: document.getElementById("panelSimulator"),
+      whatsapp: document.getElementById("panelWhatsapp"),
+      catalog: document.getElementById("panelCatalog"),
+      ai: document.getElementById("panelAi"),
+    };
+    Object.keys(panels).forEach((key) => {
+      panels[key].classList.toggle("active", key === target);
+    });
+  }
+
+  document.querySelectorAll("[data-studio-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-studio-tab");
+      if (target) switchStudioTab(target);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Chat Simulator
+  // -------------------------------------------------------------------------
   function appendSystemNote(text) {
     const note = document.createElement("div");
     note.className = "bubble bubble-system";
@@ -62,7 +287,6 @@
   }
 
   function renderWhatsAppFormattedText(container, text) {
-    // Safely render *bold* spans using DOM text nodes only (never innerHTML).
     const parts = String(text).split(/(\*[^*\n]+\*)/g);
     for (const part of parts) {
       if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
@@ -75,7 +299,7 @@
     }
   }
 
-  function appendBotReply(item) {
+  function appendBotReply(item, metaInfo) {
     const div = document.createElement("div");
     div.className = "bubble bubble-bot";
 
@@ -125,6 +349,19 @@
       div.appendChild(card);
     }
 
+    if (metaInfo) {
+      const meta = document.createElement("div");
+      meta.className = "bubble-meta";
+      if (metaInfo.ai_used) {
+        meta.textContent = `AI Grounded (${metaInfo.ai_model || "gemini-2.5-flash"}) • ${metaInfo.matched_count} verified SKU(s)`;
+      } else if (metaInfo.ai_fallback_reason) {
+        meta.textContent = `Deterministic fallback (${metaInfo.ai_fallback_reason})`;
+      } else {
+        meta.textContent = `Deterministic search • ${metaInfo.matched_count} match(es)`;
+      }
+      div.appendChild(meta);
+    }
+
     const details = document.createElement("details");
     details.className = "json-details";
     const summary = document.createElement("summary");
@@ -137,16 +374,6 @@
 
     els.chatThread.appendChild(div);
     els.chatThread.scrollTop = els.chatThread.scrollHeight;
-  }
-
-  function updateStatusLine() {
-    const modeLabel =
-      state.replyMode === "native_meta" ? "Native Meta Catalog" : "Zero-Setup Cards";
-    els.waStatusLine.textContent = `WhatsApp Cloud API v22.0 • ${modeLabel} • ${state.lang.toUpperCase()}`;
-
-    document.querySelectorAll("[data-lang]").forEach((btn) => {
-      btn.classList.toggle("active", btn.getAttribute("data-lang") === state.lang);
-    });
   }
 
   async function sendMessage(text) {
@@ -171,9 +398,7 @@
       });
 
       const data = await response.json();
-      if (state.sessionId !== requestSessionId) {
-        return;
-      }
+      if (state.sessionId !== requestSessionId) return;
 
       if (!response.ok) {
         appendSystemNote(`Error: ${data.error || response.statusText}`);
@@ -190,13 +415,13 @@
         return;
       }
 
-      for (const item of data.replies || []) {
-        appendBotReply(item);
-      }
+      const replies = data.replies || [];
+      replies.forEach((item, idx) => {
+        const meta = idx === replies.length - 1 ? data : null;
+        appendBotReply(item, meta);
+      });
     } catch (err) {
-      if (state.sessionId !== requestSessionId) {
-        return;
-      }
+      if (state.sessionId !== requestSessionId) return;
       appendSystemNote(`Network error: ${err.message}`);
     } finally {
       if (state.sessionId === requestSessionId) {
@@ -206,93 +431,778 @@
     }
   }
 
-  function renderCatalogError(message) {
-    els.catalogMeta.textContent = message;
+  function renderSimulatorCatalog(items, totalItems) {
+    els.catalogMeta.textContent = `${totalItems} products active. Click any product to query its SKU.`;
     els.catalogList.textContent = "";
-    const retryBtn = document.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "btn-secondary";
-    retryBtn.textContent = "Retry loading catalog";
-    retryBtn.addEventListener("click", () => {
-      els.catalogMeta.textContent = "Loading catalog...";
-      els.catalogList.textContent = "";
-      loadCatalog();
-    });
-    els.catalogList.appendChild(retryBtn);
-  }
 
-  async function loadCatalog() {
-    try {
-      const catalogRes = await fetch("/api/catalog");
-      if (!catalogRes.ok) {
-        let errText = `Catalog unavailable (HTTP ${catalogRes.status}).`;
-        try {
-          const payload = await catalogRes.json();
-          if (payload && payload.error) {
-            errText = payload.error;
-          }
-        } catch (_parseErr) {
-          // Keep status-based fallback message.
-        }
-        renderCatalogError(errText);
-        return;
-      }
+    for (const item of items || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "catalog-item";
+      btn.addEventListener("click", () => sendMessage(item.sku || item.name));
 
-      const cat = await catalogRes.json();
-      els.shopTitle.textContent = cat.shop_name || "AutoCatalog WhatsApp";
-      els.waShopName.textContent = cat.shop_name || "AutoCatalog Store";
-      els.catalogMeta.textContent = `${cat.total_items} products loaded. Click any item to query its SKU.`;
-      els.catalogList.textContent = "";
+      const left = document.createElement("div");
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "catalog-item-name";
+      nameSpan.textContent = item.name;
+      const subSpan = document.createElement("span");
+      subSpan.className = "catalog-item-sub";
+      subSpan.textContent = `${item.sku}${item.category ? ` • ${item.category}` : ""}`;
+      left.appendChild(nameSpan);
+      left.appendChild(subSpan);
 
-      for (const item of cat.items || []) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "catalog-item";
-        btn.addEventListener("click", () => sendMessage(item.sku || item.name));
+      const priceSpan = document.createElement("span");
+      priceSpan.className = "catalog-item-price";
+      priceSpan.textContent = formatProductPrice(item.price, item.currency);
 
-        const left = document.createElement("div");
-        const nameSpan = document.createElement("span");
-        nameSpan.className = "catalog-item-name";
-        nameSpan.textContent = item.name;
-        const subSpan = document.createElement("span");
-        subSpan.className = "catalog-item-sub";
-        subSpan.textContent = `${item.sku} • ${item.category}`;
-        left.appendChild(nameSpan);
-        left.appendChild(subSpan);
-
-        const priceSpan = document.createElement("span");
-        priceSpan.className = "catalog-item-price";
-        priceSpan.textContent = formatProductPrice(item.price, item.currency);
-
-        btn.appendChild(left);
-        btn.appendChild(priceSpan);
-        els.catalogList.appendChild(btn);
-      }
-    } catch (_err) {
-      renderCatalogError("Failed to load catalog due to a network error.");
+      btn.appendChild(left);
+      btn.appendChild(priceSpan);
+      els.catalogList.appendChild(btn);
     }
   }
 
-  async function loadInitialState() {
+  async function loadSimulatorCatalogPreview() {
     try {
-      const healthRes = await fetch("/health");
-      if (healthRes.ok) {
-        const health = await healthRes.json();
-        els.healthBadge.textContent = `Healthy • ${health.mode} • ${health.catalog.items} SKUs`;
-        els.healthBadge.className = "badge badge-ok";
+      const res = await fetch("/api/catalog");
+      if (!res.ok) {
+        els.catalogMeta.textContent = `Catalog unavailable (HTTP ${res.status}).`;
+        return;
+      }
+      const cat = await res.json();
+      updateShopBranding(cat.shop_name);
+      renderSimulatorCatalog(cat.items, cat.total_items);
+    } catch (_err) {
+      els.catalogMeta.textContent = "Failed to load catalog preview.";
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pillar 1: WhatsApp Cloud API Setup
+  // -------------------------------------------------------------------------
+  function renderSecretStatus(el, configured, masked) {
+    if (configured) {
+      el.textContent = masked ? `Configured (${masked})` : "Configured";
+      el.classList.add("set");
+    } else {
+      el.textContent = "Not set";
+      el.classList.remove("set");
+    }
+  }
+
+  function renderWhatsAppSettings(view) {
+    const webhookUrl = `${window.location.origin}${view.webhook_path || "/webhook"}`;
+    els.webhookUrlInput.value = webhookUrl;
+
+    const isLive = view.effective_transport === "meta_cloud";
+    els.transportBadge.textContent = isLive ? "Live Cloud API" : "Simulator Mode";
+    els.transportBadge.className = isLive ? "badge badge-ok" : "badge badge-neutral";
+
+    els.waLivePill.textContent = isLive ? "Live Cloud API" : "Simulator Mode";
+    els.waLivePill.className = isLive ? "badge badge-ok" : "badge badge-neutral";
+    els.modeLiveBtn.classList.toggle("active", isLive);
+    els.modeSimBtn.classList.toggle("active", !isLive);
+
+    const fields = [
+      { key: "phone_id", label: "Phone Number ID" },
+      { key: "wa_token", label: "Access Token" },
+      { key: "app_secret", label: "App Secret" },
+      { key: "verify_token", label: "Verify Token" },
+    ];
+    const missing = new Set(view.missing_fields || []);
+    els.waReadinessList.textContent = "";
+    for (const f of fields) {
+      const pill = document.createElement("span");
+      const ok = !missing.has(f.key);
+      pill.className = ok ? "badge badge-ok" : "badge badge-warn";
+      pill.textContent = `${ok ? "Ready" : "Missing"}: ${f.label}`;
+      els.waReadinessList.appendChild(pill);
+    }
+
+    if (view.persistence_note) {
+      els.waPersistenceNote.textContent = view.persistence_note;
+      els.waPersistenceNote.classList.remove("hidden");
+    } else {
+      els.waPersistenceNote.classList.add("hidden");
+    }
+
+    els.waPhoneId.value = view.phone_id || "";
+    els.waApiVersion.value = view.meta_api_version || "v22.0";
+    els.waCatalogId.value = view.catalog_id || "";
+    els.waShopNameInput.value = view.shop_name || "";
+    els.waSupportContact.value = view.support_contact || "";
+    els.waAdminPhone.value = view.admin_phone || "";
+    els.waToken.value = "";
+    els.waAppSecret.value = "";
+    els.waVerifyToken.value = "";
+    state.clearFlags.waToken = false;
+    state.clearFlags.appSecret = false;
+    state.clearFlags.verifyToken = false;
+
+    renderSecretStatus(els.waTokenStatus, view.wa_token_configured, view.wa_token_masked);
+    renderSecretStatus(els.waAppSecretStatus, view.app_secret_configured, view.app_secret_masked);
+    renderSecretStatus(
+      els.waVerifyTokenStatus,
+      view.verify_token_configured,
+      view.verify_token_masked
+    );
+
+    updateShopBranding(view.shop_name);
+
+    if (view.last_test_status) {
+      const ts = view.last_test_at ? ` (${formatTimestamp(view.last_test_at)})` : "";
+      els.waLastTestMeta.textContent = `Last connection test: ${view.last_test_status}${ts}`;
+    } else {
+      els.waLastTestMeta.textContent = "";
+    }
+  }
+
+  async function loadWhatsAppSettings() {
+    const res = await apiJson("/api/settings/whatsapp");
+    if (!res.ok) {
+      setFeedback(els.waSaveFeedback, res.data.error || "Unable to load WhatsApp settings.", "err");
+      return;
+    }
+    renderWhatsAppSettings(res.data);
+  }
+
+  async function switchTransportMode(liveMode) {
+    setFeedback(els.waModeFeedback, "Updating transport mode...");
+    const res = await apiJson("/api/settings/whatsapp", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ live_mode: liveMode }),
+    });
+    if (!res.ok) {
+      setFeedback(els.waModeFeedback, res.data.error || "Could not switch mode.", "err");
+      return;
+    }
+    renderWhatsAppSettings(res.data);
+    setFeedback(
+      els.waModeFeedback,
+      liveMode
+        ? "Live Meta WhatsApp Cloud API mode activated (no restart needed)."
+        : "Switched back to Simulator Mode (dry-run).",
+      "ok"
+    );
+    loadHealth();
+  }
+
+  async function saveWhatsAppSettings(event) {
+    event.preventDefault();
+    els.saveWaSettingsBtn.disabled = true;
+    setFeedback(els.waSaveFeedback, "Saving to SQLite...");
+    try {
+      const payload = {
+        phone_id: els.waPhoneId.value.trim(),
+        meta_api_version: els.waApiVersion.value.trim() || "v22.0",
+        catalog_id: els.waCatalogId.value.trim(),
+        shop_name: els.waShopNameInput.value.trim(),
+        support_contact: els.waSupportContact.value.trim(),
+        admin_phone: els.waAdminPhone.value.trim(),
+        clear_wa_token: state.clearFlags.waToken,
+        clear_app_secret: state.clearFlags.appSecret,
+        clear_verify_token: state.clearFlags.verifyToken,
+      };
+      if (els.waToken.value.trim()) payload.wa_token = els.waToken.value.trim();
+      if (els.waAppSecret.value.trim()) payload.app_secret = els.waAppSecret.value.trim();
+      if (els.waVerifyToken.value.trim()) payload.verify_token = els.waVerifyToken.value.trim();
+
+      const res = await apiJson("/api/settings/whatsapp", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        setFeedback(els.waSaveFeedback, res.data.error || "Failed to save settings.", "err");
+        return;
+      }
+      renderWhatsAppSettings(res.data);
+      setFeedback(els.waSaveFeedback, "WhatsApp settings saved cleanly.", "ok");
+      loadHealth();
+    } finally {
+      els.saveWaSettingsBtn.disabled = false;
+    }
+  }
+
+  async function runWhatsAppTestSend(verifyOnly) {
+    els.waVerifyOnlyBtn.disabled = true;
+    els.waTestSendBtn.disabled = true;
+    els.waTestResultBox.classList.remove("hidden");
+    els.waTestResultTitle.textContent = verifyOnly
+      ? "Verifying Meta Graph API Credentials..."
+      : "Verifying & Sending Live Test WhatsApp Message...";
+    els.waTestResultStatus.textContent = "Calling Meta...";
+    els.waTestResultStatus.className = "badge badge-neutral";
+    els.waTestResultSummary.textContent = "";
+    els.waTestResultJson.textContent = "";
+
+    try {
+      const res = await apiJson("/api/whatsapp/test-send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to: verifyOnly ? "" : els.waTestRecipient.value.trim(),
+          message: els.waTestMessage.value.trim(),
+          verify_only: verifyOnly,
+        }),
+      });
+
+      const d = res.data || {};
+      els.waTestResultTitle.textContent = d.message_sent
+        ? "Live WhatsApp Test Delivered"
+        : d.verified_connection
+          ? "Meta Credentials Verified"
+          : "Meta Graph API Check Failed";
+      els.waTestResultStatus.textContent = `HTTP ${d.send_http_status || d.verify_http_status || res.status}`;
+      els.waTestResultStatus.className = res.ok ? "badge badge-ok" : "badge badge-err";
+      els.waTestResultSummary.textContent = d.summary || d.error || "No response summary.";
+      els.waTestResultJson.textContent = JSON.stringify(d, null, 2);
+      loadWhatsAppSettings();
+    } catch (err) {
+      els.waTestResultTitle.textContent = "Network Error";
+      els.waTestResultStatus.textContent = "Error";
+      els.waTestResultStatus.className = "badge badge-err";
+      els.waTestResultSummary.textContent = err.message;
+    } finally {
+      els.waVerifyOnlyBtn.disabled = false;
+      els.waTestSendBtn.disabled = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pillar 2: Catalog Manager (Google Sheets Sync, CRUD, Import/Export)
+  // -------------------------------------------------------------------------
+  function resetProductForm() {
+    els.editingOriginalSku.value = "";
+    els.productFormTitle.textContent = "Add New Product";
+    els.saveProductBtn.textContent = "Add Product";
+    els.cancelEditProductBtn.classList.add("hidden");
+    els.productEditorForm.reset();
+    els.prodCurrency.value = "INR";
+    setFeedback(els.productSaveFeedback, "");
+  }
+
+  function loadProductIntoForm(item) {
+    els.editingOriginalSku.value = item.sku;
+    els.productFormTitle.textContent = `Edit Product (${item.sku})`;
+    els.saveProductBtn.textContent = "Save Changes";
+    els.cancelEditProductBtn.classList.remove("hidden");
+    els.prodSku.value = item.sku || "";
+    els.prodName.value = item.name || "";
+    els.prodCategory.value = item.category || "";
+    els.prodPrice.value = item.price != null ? String(item.price) : "";
+    els.prodCurrency.value = item.currency || "INR";
+    els.prodStock.value = item.stock != null ? String(item.stock) : "";
+    els.prodKeywords.value = item.keywords || "";
+    els.prodDescription.value = item.description || "";
+    els.prodImageUrl.value = item.image_url || "";
+    els.prodUpiLink.value = item.upi_link || "";
+    setFeedback(els.productSaveFeedback, "");
+    els.prodName.focus();
+  }
+
+  function renderInventoryTable() {
+    const query = (els.catalogFilterInput.value || "").trim().toLowerCase();
+    const filtered = state.inventory.filter((item) => {
+      if (!query) return true;
+      const hay = `${item.sku} ${item.name} ${item.category} ${item.keywords}`.toLowerCase();
+      return hay.includes(query);
+    });
+
+    els.catalogTableMeta.textContent =
+      query && filtered.length !== state.inventory.length
+        ? `Showing ${filtered.length} of ${state.inventory.length} products`
+        : `${state.inventory.length} products in active catalog`;
+
+    els.inventoryTableBody.textContent = "";
+    if (filtered.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "hint";
+      td.textContent = query
+        ? "No products match your filter."
+        : "Catalog is empty. Add a product or sync a Google Sheet above.";
+      tr.appendChild(td);
+      els.inventoryTableBody.appendChild(tr);
+      return;
+    }
+
+    for (const item of filtered) {
+      const tr = document.createElement("tr");
+
+      const skuTd = document.createElement("td");
+      skuTd.className = "sku-cell";
+      skuTd.textContent = item.sku;
+      tr.appendChild(skuTd);
+
+      const prodTd = document.createElement("td");
+      const title = document.createElement("span");
+      title.className = "prod-title";
+      title.textContent = item.name;
+      prodTd.appendChild(title);
+      const subParts = [];
+      if (item.category) subParts.push(item.category);
+      if (item.upi_link) subParts.push("UPI");
+      if (item.image_url) subParts.push("Image");
+      if (subParts.length > 0) {
+        const meta = document.createElement("span");
+        meta.className = "prod-meta";
+        meta.textContent = subParts.join(" • ");
+        prodTd.appendChild(meta);
+      }
+      tr.appendChild(prodTd);
+
+      const priceTd = document.createElement("td");
+      priceTd.className = "num";
+      priceTd.textContent = formatProductPrice(item.price, item.currency);
+      tr.appendChild(priceTd);
+
+      const stockTd = document.createElement("td");
+      stockTd.className = "num";
+      const stockPill = document.createElement("span");
+      if (item.stock === 0) {
+        stockPill.className = "badge badge-err";
+        stockPill.textContent = "Out";
+      } else if (item.stock != null) {
+        stockPill.className = "badge badge-ok";
+        stockPill.textContent = String(item.stock);
       } else {
-        els.healthBadge.textContent = `Degraded (HTTP ${healthRes.status})`;
+        stockPill.className = "badge badge-neutral";
+        stockPill.textContent = "—";
+      }
+      stockTd.appendChild(stockPill);
+      tr.appendChild(stockTd);
+
+      const actionsTd = document.createElement("td");
+      const rowActions = document.createElement("div");
+      rowActions.className = "row-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn-secondary btn-compact";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => loadProductIntoForm(item));
+      rowActions.appendChild(editBtn);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-danger btn-compact";
+      const confirming = state.pendingDeleteSku === item.sku;
+      delBtn.textContent = confirming ? "Confirm?" : "Delete";
+      delBtn.addEventListener("click", () => {
+        if (state.pendingDeleteSku === item.sku) {
+          state.pendingDeleteSku = null;
+          deleteProduct(item.sku);
+        } else {
+          state.pendingDeleteSku = item.sku;
+          renderInventoryTable();
+        }
+      });
+      rowActions.appendChild(delBtn);
+
+      actionsTd.appendChild(rowActions);
+      tr.appendChild(actionsTd);
+      els.inventoryTableBody.appendChild(tr);
+    }
+  }
+
+  async function loadCatalogItems() {
+    const res = await apiJson("/api/catalog/items");
+    if (!res.ok) {
+      els.catalogTableMeta.textContent = res.data.error || "Unable to load catalog manager.";
+      return;
+    }
+    const d = res.data;
+    state.inventory = d.items || [];
+    state.pendingDeleteSku = null;
+
+    const sourceLabel = formatSourceLabel(d.source);
+    els.catalogSourceBadge.textContent = sourceLabel;
+    els.catalogSourceBadge.className =
+      d.source === "google_sheet" || d.source === "sqlite_managed"
+        ? "badge badge-ok"
+        : "badge badge-neutral";
+    els.catalogCountBadge.textContent = `${d.total_items} SKUs • ${sourceLabel}`;
+
+    if (d.sheet_csv_url && !els.sheetUrlInput.value) {
+      els.sheetUrlInput.value = d.sheet_csv_url;
+    }
+    if (d.last_sheet_sync_at) {
+      setFeedback(
+        els.sheetSyncFeedback,
+        `Last synced ${d.last_sheet_sync_count || d.total_items} items at ${formatTimestamp(d.last_sheet_sync_at)}`,
+        "ok"
+      );
+    }
+
+    renderInventoryTable();
+    renderSimulatorCatalog(state.inventory.slice(0, 50), d.total_items);
+  }
+
+  async function saveProduct(event) {
+    event.preventDefault();
+    els.saveProductBtn.disabled = true;
+    const originalSku = els.editingOriginalSku.value.trim();
+    const isEdit = originalSku.length > 0;
+
+    const priceVal = els.prodPrice.value.trim();
+    const stockVal = els.prodStock.value.trim();
+
+    const payload = {
+      sku: els.prodSku.value.trim(),
+      name: els.prodName.value.trim(),
+      category: els.prodCategory.value.trim(),
+      description: els.prodDescription.value.trim(),
+      keywords: els.prodKeywords.value.trim(),
+      price: priceVal === "" ? null : Number(priceVal),
+      currency: els.prodCurrency.value.trim() || "INR",
+      stock: stockVal === "" ? null : parseInt(stockVal, 10),
+      image_url: els.prodImageUrl.value.trim() || null,
+      upi_link: els.prodUpiLink.value.trim() || null,
+    };
+
+    try {
+      const url = isEdit
+        ? `/api/catalog/items/${encodeURIComponent(originalSku)}`
+        : "/api/catalog/items";
+      const res = await apiJson(url, {
+        method: isEdit ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        setFeedback(els.productSaveFeedback, res.data.error || "Failed to save product.", "err");
+        return;
+      }
+      resetProductForm();
+      setFeedback(
+        els.productSaveFeedback,
+        isEdit ? `Updated ${payload.sku}.` : `Added ${payload.sku} to catalog.`,
+        "ok"
+      );
+      await loadCatalogItems();
+      loadHealth();
+    } finally {
+      els.saveProductBtn.disabled = false;
+    }
+  }
+
+  async function deleteProduct(sku) {
+    const res = await apiJson(`/api/catalog/items/${encodeURIComponent(sku)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      setFeedback(els.productSaveFeedback, res.data.error || "Failed to delete product.", "err");
+      return;
+    }
+    if (els.editingOriginalSku.value === sku) {
+      resetProductForm();
+    }
+    setFeedback(els.productSaveFeedback, `Deleted ${sku}.`, "ok");
+    await loadCatalogItems();
+    loadHealth();
+  }
+
+  async function syncGoogleSheet(useSavedOnly) {
+    els.syncSheetBtn.disabled = true;
+    els.refreshSheetBtn.disabled = true;
+    setFeedback(els.sheetSyncFeedback, "Fetching & validating Google Sheet CSV...");
+    try {
+      const url = useSavedOnly ? null : els.sheetUrlInput.value.trim() || null;
+      const res = await apiJson("/api/catalog/sync-sheet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sheet_csv_url: url }),
+      });
+      if (!res.ok) {
+        setFeedback(els.sheetSyncFeedback, res.data.error || "Sheet sync failed.", "err");
+        return;
+      }
+      setFeedback(
+        els.sheetSyncFeedback,
+        `Synced ${res.data.synced_count} products from Google Sheet into SQLite.`,
+        "ok"
+      );
+      await loadCatalogItems();
+      loadHealth();
+    } finally {
+      els.syncSheetBtn.disabled = false;
+      els.refreshSheetBtn.disabled = false;
+    }
+  }
+
+  async function runCsvImport() {
+    const csv = els.bulkCsvTextarea.value.trim();
+    if (!csv) {
+      setFeedback(els.csvImportFeedback, "Paste CSV text or upload a .csv file first.", "err");
+      return;
+    }
+    els.runCsvImportBtn.disabled = true;
+    setFeedback(els.csvImportFeedback, "Importing CSV into SQLite...");
+    try {
+      const res = await apiJson("/api/catalog/import-csv", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          csv,
+          mode: els.csvImportMode.value,
+        }),
+      });
+      if (!res.ok) {
+        setFeedback(els.csvImportFeedback, res.data.error || "Import failed.", "err");
+        return;
+      }
+      setFeedback(
+        els.csvImportFeedback,
+        `Imported ${res.data.imported_count} products (${res.data.total_items} total).`,
+        "ok"
+      );
+      await loadCatalogItems();
+      loadHealth();
+    } finally {
+      els.runCsvImportBtn.disabled = false;
+    }
+  }
+
+  async function downloadCsv(endpoint, filename) {
+    setFeedback(els.sheetSyncFeedback, `Preparing ${filename}...`);
+    try {
+      const response = await fetch(endpoint, { headers: apiHeaders({ Accept: "text/csv" }) });
+      if (!response.ok) {
+        let msg = `Export failed (HTTP ${response.status})`;
+        try {
+          const payload = await response.json();
+          if (payload.error) msg = payload.error;
+        } catch (_e) {
+          // keep fallback message
+        }
+        setFeedback(els.sheetSyncFeedback, msg, "err");
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setFeedback(els.sheetSyncFeedback, `Downloaded ${filename}.`, "ok");
+    } catch (err) {
+      setFeedback(els.sheetSyncFeedback, `Export error: ${err.message}`, "err");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pillar 3: Gemini 2.5 Flash AI Sales Assistant
+  // -------------------------------------------------------------------------
+  function renderAiSettings(view) {
+    state.aiActive = Boolean(view.active);
+    state.aiModel = view.model || "gemini-2.5-flash";
+
+    els.aiEnabledToggle.checked = Boolean(view.enabled);
+    els.aiModelSelect.value = state.aiModel;
+    els.aiMaxRecsSelect.value = String(view.max_recommendations || 4);
+    els.aiPersonaInput.value = view.persona || "";
+    els.aiApiKeyInput.value = "";
+    state.clearFlags.aiKey = false;
+
+    if (view.api_key_configured) {
+      const src = view.api_key_source === "env" ? "GEMINI_API_KEY env" : "SQLite";
+      const mask = view.api_key_masked ? ` ${view.api_key_masked}` : "";
+      els.aiKeyStatus.textContent = `Configured (${src}${mask})`;
+      els.aiKeyStatus.classList.add("set");
+    } else {
+      els.aiKeyStatus.textContent = "Not set";
+      els.aiKeyStatus.classList.remove("set");
+    }
+
+    if (view.active) {
+      els.aiConfigPill.textContent = `Active • ${state.aiModel}`;
+      els.aiConfigPill.className = "badge badge-ok";
+      els.aiStatusBadge.textContent = `AI: ${state.aiModel}`;
+      els.aiStatusBadge.className = "badge badge-ok";
+    } else if (view.enabled && !view.api_key_configured) {
+      els.aiConfigPill.textContent = "Key Required";
+      els.aiConfigPill.className = "badge badge-warn";
+      els.aiStatusBadge.textContent = "AI Key Needed";
+      els.aiStatusBadge.className = "badge badge-warn";
+    } else {
+      els.aiConfigPill.textContent = "Disabled";
+      els.aiConfigPill.className = "badge badge-neutral";
+      els.aiStatusBadge.textContent = "AI Off";
+      els.aiStatusBadge.className = "badge badge-neutral";
+    }
+
+    if (view.last_status) {
+      const ts = view.last_tested_at ? ` (${formatTimestamp(view.last_tested_at)})` : "";
+      els.aiLastStatusNote.textContent = `${view.last_status}${ts}`;
+    } else {
+      els.aiLastStatusNote.textContent = "";
+    }
+
+    updateStatusLine();
+  }
+
+  async function loadAiSettings() {
+    const res = await apiJson("/api/settings/ai");
+    if (!res.ok) {
+      setFeedback(els.aiSaveFeedback, res.data.error || "Unable to load AI settings.", "err");
+      return;
+    }
+    renderAiSettings(res.data);
+  }
+
+  async function saveAiSettings(event) {
+    event.preventDefault();
+    els.saveAiSettingsBtn.disabled = true;
+    setFeedback(els.aiSaveFeedback, "Saving AI settings...");
+    try {
+      const payload = {
+        enabled: els.aiEnabledToggle.checked,
+        model: els.aiModelSelect.value,
+        max_recommendations: parseInt(els.aiMaxRecsSelect.value, 10) || 4,
+        persona: els.aiPersonaInput.value.trim(),
+        clear_api_key: state.clearFlags.aiKey,
+      };
+      if (els.aiApiKeyInput.value.trim()) {
+        payload.api_key = els.aiApiKeyInput.value.trim();
+      }
+      const res = await apiJson("/api/settings/ai", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        setFeedback(els.aiSaveFeedback, res.data.error || "Failed to save AI settings.", "err");
+        return;
+      }
+      renderAiSettings(res.data);
+      setFeedback(els.aiSaveFeedback, "AI Assistant settings saved.", "ok");
+      loadHealth();
+    } finally {
+      els.saveAiSettingsBtn.disabled = false;
+    }
+  }
+
+  async function runAiTest(event) {
+    event.preventDefault();
+    els.runAiTestBtn.disabled = true;
+    els.aiTestResultBox.classList.remove("hidden");
+    els.aiTestResultTitle.textContent = "Querying Gemini...";
+    els.aiTestResultBadge.textContent = "Running";
+    els.aiTestResultBadge.className = "badge badge-neutral";
+    els.aiTestReplyPreview.textContent = "";
+    els.aiTestSkuChips.textContent = "";
+    els.aiTestResultJson.textContent = "";
+
+    try {
+      const res = await apiJson("/api/ai/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: els.aiTestQuery.value.trim(),
+          lang: els.aiTestLang.value,
+        }),
+      });
+      const d = res.data || {};
+      if (res.ok && d.ok) {
+        els.aiTestResultTitle.textContent = `Verified Grounded Reply (${d.latency_ms}ms)`;
+        els.aiTestResultBadge.textContent = d.price_check_rewritten
+          ? "Grounded (Price Guard)"
+          : "100% Grounded";
+        els.aiTestResultBadge.className = "badge badge-ok";
+        els.aiTestReplyPreview.textContent = d.reply_preview || "";
+        for (const sku of d.recommended_skus || []) {
+          const chip = document.createElement("span");
+          chip.className = "badge badge-ok";
+          chip.textContent = sku;
+          els.aiTestSkuChips.appendChild(chip);
+        }
+      } else {
+        els.aiTestResultTitle.textContent = "AI Test Failed";
+        els.aiTestResultBadge.textContent = `HTTP ${res.status}`;
+        els.aiTestResultBadge.className = "badge badge-err";
+        els.aiTestReplyPreview.textContent = d.error || "Gemini API call failed.";
+      }
+      els.aiTestResultJson.textContent = JSON.stringify(d, null, 2);
+      loadAiSettings();
+    } finally {
+      els.runAiTestBtn.disabled = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Health & Boot
+  // -------------------------------------------------------------------------
+  async function loadHealth() {
+    try {
+      const res = await fetch("/health");
+      if (res.ok) {
+        const health = await res.json();
+        els.healthBadge.textContent = `Healthy • ${health.mode}`;
+        els.healthBadge.className = "badge badge-ok";
+        els.catalogCountBadge.textContent = `${health.catalog.items} SKUs • ${formatSourceLabel(health.catalog.source)}`;
+      } else {
+        els.healthBadge.textContent = `Degraded (HTTP ${res.status})`;
+        els.healthBadge.className = "badge badge-err";
       }
     } catch (_err) {
       els.healthBadge.textContent = "Server unreachable";
+      els.healthBadge.className = "badge badge-err";
     }
-
-    await loadCatalog();
-    updateStatusLine();
-    appendSystemNote("Interactive simulator ready. No Meta credentials needed. Try a quick query or type below.");
   }
 
-  // Event bindings
+  async function loadAllStudioPanels() {
+    await Promise.all([
+      loadHealth(),
+      loadSimulatorCatalogPreview(),
+      loadWhatsAppSettings(),
+      loadCatalogItems(),
+      loadAiSettings(),
+    ]);
+  }
+
+  async function boot() {
+    els.webhookUrlInput.value = `${window.location.origin}/webhook`;
+    const statusRes = await apiJson("/api/studio/status");
+    if (statusRes.ok && statusRes.data.auth_required && !statusRes.data.unlocked) {
+      els.adminAuthBar.classList.remove("hidden");
+      await Promise.all([loadHealth(), loadSimulatorCatalogPreview()]);
+    } else {
+      els.adminAuthBar.classList.add("hidden");
+      await loadAllStudioPanels();
+    }
+    updateStatusLine();
+    appendSystemNote(
+      "AutoCatalog Studio ready. Test multilingual queries here, or configure WhatsApp Cloud API, Catalog Manager, and Gemini AI in the tabs above."
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Event Bindings
+  // -------------------------------------------------------------------------
+  els.adminAuthForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    state.adminToken = els.adminTokenInput.value.trim();
+    const res = await apiJson("/api/studio/status");
+    if (res.ok && res.data.unlocked) {
+      els.adminAuthBar.classList.add("hidden");
+      els.adminTokenInput.value = "";
+      setFeedback(document.getElementById("adminAuthFeedback"), "");
+      await loadAllStudioPanels();
+    } else {
+      setFeedback(
+        document.getElementById("adminAuthFeedback"),
+        "Invalid admin dashboard token.",
+        "err"
+      );
+    }
+  });
+
+  // Simulator events
   els.chatForm.addEventListener("submit", (event) => {
     event.preventDefault();
     const msg = els.messageInput.value;
@@ -351,5 +1261,116 @@
     appendSystemNote("Started a fresh customer session (EN).");
   });
 
-  loadInitialState();
+  // WhatsApp Setup events
+  els.modeSimBtn.addEventListener("click", () => switchTransportMode(false));
+  els.modeLiveBtn.addEventListener("click", () => switchTransportMode(true));
+
+  els.copyWebhookBtn.addEventListener("click", async () => {
+    const val = els.webhookUrlInput.value;
+    try {
+      await navigator.clipboard.writeText(val);
+      els.copyWebhookBtn.textContent = "Copied";
+      setTimeout(() => {
+        els.copyWebhookBtn.textContent = "Copy URL";
+      }, 1600);
+    } catch (_err) {
+      els.webhookUrlInput.select();
+      document.execCommand("copy");
+    }
+  });
+
+  els.clearWaTokenBtn.addEventListener("click", () => {
+    state.clearFlags.waToken = true;
+    els.waToken.value = "";
+    els.waTokenStatus.textContent = "Will clear on Save";
+    els.waTokenStatus.classList.remove("set");
+  });
+  els.waToken.addEventListener("input", () => {
+    if (els.waToken.value.trim()) state.clearFlags.waToken = false;
+  });
+  els.clearAppSecretBtn.addEventListener("click", () => {
+    state.clearFlags.appSecret = true;
+    els.waAppSecret.value = "";
+    els.waAppSecretStatus.textContent = "Will clear on Save";
+    els.waAppSecretStatus.classList.remove("set");
+  });
+  els.waAppSecret.addEventListener("input", () => {
+    if (els.waAppSecret.value.trim()) state.clearFlags.appSecret = false;
+  });
+  els.clearVerifyTokenBtn.addEventListener("click", () => {
+    state.clearFlags.verifyToken = true;
+    els.waVerifyToken.value = "";
+    els.waVerifyTokenStatus.textContent = "Will clear on Save";
+    els.waVerifyTokenStatus.classList.remove("set");
+  });
+  els.waVerifyToken.addEventListener("input", () => {
+    if (els.waVerifyToken.value.trim()) state.clearFlags.verifyToken = false;
+  });
+
+  els.waSettingsForm.addEventListener("submit", saveWhatsAppSettings);
+  els.waVerifyOnlyBtn.addEventListener("click", () => runWhatsAppTestSend(true));
+  els.waTestSendForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runWhatsAppTestSend(false);
+  });
+
+  // Catalog Manager events
+  els.sheetSyncForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    syncGoogleSheet(false);
+  });
+  els.refreshSheetBtn.addEventListener("click", () => syncGoogleSheet(true));
+  els.toggleCsvImportBtn.addEventListener("click", () => {
+    els.csvImportDrawer.classList.toggle("hidden");
+  });
+  els.cancelCsvImportBtn.addEventListener("click", () => {
+    els.csvImportDrawer.classList.add("hidden");
+  });
+  els.csvFileInput.addEventListener("change", () => {
+    const file = els.csvFileInput.files && els.csvFileInput.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      els.bulkCsvTextarea.value = String(reader.result || "");
+      setFeedback(els.csvImportFeedback, `Loaded ${file.name}. Click Import Products to apply.`);
+    };
+    reader.readAsText(file);
+  });
+  els.runCsvImportBtn.addEventListener("click", runCsvImport);
+  els.exportMetaCsvBtn.addEventListener("click", () =>
+    downloadCsv("/api/catalog/export-meta-csv", "meta-commerce-catalog.csv")
+  );
+  els.exportSheetCsvBtn.addEventListener("click", () =>
+    downloadCsv("/api/catalog/export-sheet-csv", "autocatalog-sheet.csv")
+  );
+  els.catalogFilterInput.addEventListener("input", renderInventoryTable);
+  els.productEditorForm.addEventListener("submit", saveProduct);
+  els.cancelEditProductBtn.addEventListener("click", resetProductForm);
+
+  // AI Assistant events
+  els.clearAiKeyBtn.addEventListener("click", () => {
+    state.clearFlags.aiKey = true;
+    els.aiApiKeyInput.value = "";
+    els.aiKeyStatus.textContent = "Will clear on Save";
+    els.aiKeyStatus.classList.remove("set");
+  });
+  els.aiApiKeyInput.addEventListener("input", () => {
+    if (els.aiApiKeyInput.value.trim()) state.clearFlags.aiKey = false;
+  });
+  document.querySelectorAll("[data-persona-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.getAttribute("data-persona-preset");
+      if (preset) els.aiPersonaInput.value = preset;
+    });
+  });
+  document.querySelectorAll("[data-ai-probe]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const probe = btn.getAttribute("data-ai-probe");
+      if (probe) els.aiTestQuery.value = probe;
+    });
+  });
+  els.aiSettingsForm.addEventListener("submit", saveAiSettings);
+  els.aiTestForm.addEventListener("submit", runAiTest);
+
+  boot();
 })();
