@@ -73,6 +73,9 @@ pub struct Config {
     pub db_path: String,
     pub sender_rate_limit_per_min: u32,
     pub simulator_rate_limit_per_min: u32,
+    pub webhook_ingress_rate_limit_per_min: u32,
+    pub webhook_auth_fail_limit_per_min: u32,
+    pub trust_proxy_headers: bool,
     pub max_webhook_concurrency: usize,
 }
 
@@ -162,6 +165,17 @@ impl Config {
             parse_u32(&get_trimmed, "SENDER_RATE_LIMIT_PER_MIN", 20)?.max(1);
         let simulator_rate_limit_per_min =
             parse_u32(&get_trimmed, "SIMULATOR_RATE_LIMIT_PER_MIN", 60)?.max(1);
+        let webhook_ingress_rate_limit_per_min =
+            parse_u32(&get_trimmed, "WEBHOOK_INGRESS_RATE_LIMIT_PER_MIN", 600)?.max(1);
+        let webhook_auth_fail_limit_per_min =
+            parse_u32(&get_trimmed, "WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN", 30)?.max(1);
+        let trust_proxy_headers = matches!(
+            get_trimmed("TRUST_PROXY_HEADERS")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("true" | "1" | "yes")
+        );
         let max_webhook_concurrency =
             parse_usize(&get_trimmed, "MAX_WEBHOOK_CONCURRENCY", 32)?.clamp(1, 256);
 
@@ -210,6 +224,9 @@ impl Config {
             db_path: get_trimmed("DB_PATH").unwrap_or_else(|| "autocatalog.db".to_owned()),
             sender_rate_limit_per_min,
             simulator_rate_limit_per_min,
+            webhook_ingress_rate_limit_per_min,
+            webhook_auth_fail_limit_per_min,
+            trust_proxy_headers,
             max_webhook_concurrency,
         })
     }

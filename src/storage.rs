@@ -70,7 +70,7 @@ impl StateStore {
 
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS user_languages (
@@ -139,20 +139,17 @@ impl StateStore {
                 .lock()
                 .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
             guard.execute(
-                "INSERT INTO user_languages (sender_hash, lang, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(sender_hash) DO UPDATE SET
-                     lang = excluded.lang,
-                     updated_at = excluded.updated_at",
+                "INSERT OR REPLACE INTO user_languages (sender_hash, lang, updated_at)
+                 VALUES (?1, ?2, ?3)",
                 params![key, lang.as_code(), now],
             )?;
             if let Some(cap) = max_rows {
                 let cap_i64 = i64::try_from(cap).unwrap_or(i64::MAX);
                 let _ = guard.execute(
                     "DELETE FROM user_languages
-                     WHERE sender_hash NOT IN (
-                         SELECT sender_hash FROM user_languages
-                         ORDER BY updated_at DESC, rowid DESC
+                     WHERE rowid NOT IN (
+                         SELECT rowid FROM user_languages
+                         ORDER BY rowid DESC
                          LIMIT ?1
                      )",
                     params![cap_i64],
@@ -280,7 +277,42 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
-    /// Count all pending rows across any phone_id (used to warn on dry-run startups).
+    /// Load unfinished (`status = 'pending'`) webhook messages for a single sender owned by
+    /// `phone_id` in exact insertion (`rowid ASC`) order for in-process halted-sender recovery.
+    pub async fn load_pending_messages_for_sender(
+        &self,
+        phone_id: &str,
+        sender: &str,
+    ) -> Result<Vec<PendingWebhookMessage>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let owner_phone_id = phone_id.to_owned();
+        let sender_owned = sender.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let mut stmt = guard.prepare(
+                "SELECT message_id, sender, body
+                 FROM processed_messages
+                 WHERE status = 'pending' AND phone_id = ?1 AND sender = ?2
+                 ORDER BY rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![owner_phone_id, sender_owned], |row| {
+                    Ok(PendingWebhookMessage {
+                        message_id: row.get(0)?,
+                        sender: row.get(1)?,
+                        text: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Count all pending rows across any phone_id (used for health reporting and dry-run warnings).
     pub async fn count_pending_messages(&self) -> Result<usize, StorageError> {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
@@ -348,4 +380,30 @@ fn unix_now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_language_prune_survives_backward_clock_step() {
+        let store = StateStore::open_ephemeral_bounded(2).expect("bounded store");
+        store.set_user_language("old_a", Lang::Hi).await.unwrap();
+        store.set_user_language("old_b", Lang::Ta).await.unwrap();
+
+        // Simulate a wall-clock step backward by pushing existing rows' updated_at far into the future.
+        {
+            let guard = store.conn.lock().expect("conn lock");
+            guard
+                .execute("UPDATE user_languages SET updated_at = 4102444800", [])
+                .expect("set future updated_at");
+        }
+
+        // Newly written sender must still survive pruning by monotonic rowid order.
+        store.set_user_language("fresh_c", Lang::Ta).await.unwrap();
+        assert_eq!(store.get_user_language("fresh_c").await.unwrap(), Lang::Ta);
+        assert_eq!(store.get_user_language("old_b").await.unwrap(), Lang::Ta);
+        assert_eq!(store.get_user_language("old_a").await.unwrap(), Lang::En);
+    }
 }

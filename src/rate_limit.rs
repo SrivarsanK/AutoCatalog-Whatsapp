@@ -1,11 +1,14 @@
+use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
+use governor::clock::{Clock, DefaultClock};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 
 const CLEANUP_EVERY_N_CHECKS: u64 = 256;
+const MAX_TRACKED_PENALTY_KEYS: usize = 4_096;
 
 /// Bounded keyed per-sender / per-client token-bucket rate limiter.
 #[derive(Clone)]
@@ -47,6 +50,22 @@ impl KeyedLimiter {
         self.inner.check_key(&key.to_owned()).is_ok()
     }
 
+    /// Wait asynchronously until one token is consumed from this shared keyed limiter.
+    pub async fn await_key(&self, key: &str) {
+        let owned = key.to_owned();
+        let clock = DefaultClock::default();
+        loop {
+            self.maybe_prune();
+            match self.inner.check_key(&owned) {
+                Ok(()) => return,
+                Err(not_until) => {
+                    let wait = not_until.wait_time_from(clock.now());
+                    tokio::time::sleep(wait.max(Duration::from_millis(1))).await;
+                }
+            }
+        }
+    }
+
     fn maybe_prune(&self) {
         if self
             .checks
@@ -56,5 +75,72 @@ impl KeyedLimiter {
             self.inner.retain_recent();
             self.inner.shrink_to_fit();
         }
+    }
+}
+
+/// Bounded per-client failed-authentication penalty limiter.
+///
+/// Legitimate callers only invoke `is_blocked` (read-only, zero allocation) and never consume
+/// failure budget. Only failed authentication attempts call `record_failure`; once a client
+/// reaches `max_failures` within `window`, subsequent requests are rejected before reading bodies.
+#[derive(Clone)]
+pub struct FailurePenaltyLimiter {
+    entries: Arc<StdMutex<HashMap<String, (Instant, u32)>>>,
+    max_failures: u32,
+    window: Duration,
+}
+
+impl FailurePenaltyLimiter {
+    pub fn per_minute(max_failures: u32) -> Self {
+        Self::with_window(max_failures, Duration::from_secs(60))
+    }
+
+    pub fn with_window(max_failures: u32, window: Duration) -> Self {
+        Self {
+            entries: Arc::new(StdMutex::new(HashMap::new())),
+            max_failures: max_failures.max(1),
+            window: window.max(Duration::from_millis(1)),
+        }
+    }
+
+    pub fn is_blocked(&self, key: &str) -> bool {
+        let map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(key).is_some_and(|&(start, count)| {
+            start.elapsed() < self.window && count >= self.max_failures
+        })
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+
+        if let Some(entry) = map.get_mut(key) {
+            if entry.0.elapsed() >= self.window {
+                *entry = (now, 1);
+            } else {
+                entry.1 = entry.1.saturating_add(1);
+            }
+            return;
+        }
+
+        if map.len() >= MAX_TRACKED_PENALTY_KEYS {
+            map.retain(|_, (start, _)| start.elapsed() < self.window);
+            if map.len() >= MAX_TRACKED_PENALTY_KEYS
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+
+        map.insert(key.to_owned(), (now, 1));
     }
 }

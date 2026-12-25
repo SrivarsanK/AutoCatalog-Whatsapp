@@ -16,11 +16,12 @@ use crate::bot::BotEngine;
 use crate::catalog::CatalogStore;
 use crate::config::{Config, RunMode};
 use crate::http::{AppState, WebhookDispatcher};
-use crate::rate_limit::KeyedLimiter;
+use crate::rate_limit::{FailurePenaltyLimiter, KeyedLimiter};
 use crate::storage::StateStore;
 use crate::whatsapp::{
     AdminNotifier, DryRunTransport, MetaCloudTransport, ReplyMode, TransportKind, WhatsAppTransport,
 };
+use tokio::sync::Semaphore;
 
 pub fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
@@ -57,6 +58,13 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
     let admin = Arc::new(AdminNotifier::new(config.admin_phone.clone()));
     let sender_limiter = KeyedLimiter::per_minute(config.sender_rate_limit_per_min);
     let simulator_sender_limiter = KeyedLimiter::per_minute(config.sender_rate_limit_per_min);
+    let webhook_ingress_limiter =
+        KeyedLimiter::per_minute(config.webhook_ingress_rate_limit_per_min);
+    let webhook_auth_fail_limiter =
+        FailurePenaltyLimiter::per_minute(config.webhook_auth_fail_limit_per_min);
+    let webhook_ingress_semaphore = Arc::new(Semaphore::new(
+        config.max_webhook_concurrency.saturating_mul(2).max(16),
+    ));
     let simulator_limiter = KeyedLimiter::per_minute(config.simulator_rate_limit_per_min);
     let simulator_global_limiter =
         KeyedLimiter::per_minute(config.simulator_rate_limit_per_min.saturating_mul(5));
@@ -139,6 +147,9 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
         storage,
         transport_kind,
         dispatcher,
+        webhook_ingress_limiter,
+        webhook_auth_fail_limiter,
+        webhook_ingress_semaphore,
         simulator_limiter,
         simulator_global_limiter,
         started_at: Instant::now(),

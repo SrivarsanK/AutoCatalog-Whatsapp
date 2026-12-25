@@ -72,6 +72,13 @@ impl BotEngine {
         self.sender_limiter.min_interval()
     }
 
+    /// Consume one token from the shared per-sender limiter, waiting asynchronously if needed.
+    /// Used by `DispatchContext::Recovered` outside the shared worker semaphore so recovery and
+    /// live dispatch account against the exact same per-sender quota.
+    pub async fn await_sender_quota(&self, sender: &str) {
+        self.sender_limiter.await_key(sender).await;
+    }
+
     pub async fn handle_message(
         &self,
         sender: &str,

@@ -17,9 +17,9 @@ Connect a published Google Sheet to Meta's WhatsApp Cloud API (`v22.0`) with ins
   - Lean ~5 MB binary, <50ms cold start, ~10 MB RAM on free-tier hosting (Render Free, Fly.io, `$3` VPS).
   - Constant-time HMAC-SHA256 (`X-Hub-Signature-256`) and constant-time `VERIFY_TOKEN` verification; fails closed on startup if secrets are missing in production mode.
   - Iterates every `entry[].changes[].value.messages[]` batch with SQLite `message.id` idempotency deduplication and immediate HTTP `200` webhook ACK.
-  - Keyed per-sender (`message.from`) rate limiting instead of global IP throttling that breaks Meta's shared webhook egress IPs.
+  - Keyed per-sender (`message.from`) rate limiting instead of single-customer per-IP throttling that breaks Meta's shared webhook egress IPs, paired with pre-authentication failed-auth penalties and high-ceiling ingress caps that reject abusive unsigned floods before body buffering.
   - Single-flight Google Sheets CSV cache with automatic stale-cache fallback on outages and rate-limited WhatsApp admin alerts.
-  - Persistent SQLite storage (`PRAGMA secure_delete = ON`): per-user EN/HI/TA language preferences are stored under SHA-256 hashed sender keys (`user_languages`), while in-flight pending webhook records (`processed_messages`) temporarily hold sender number and message text for crash recovery and clear both payload fields upon completion.
+  - Persistent SQLite storage (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA secure_delete = ON`): every accepted webhook message is fsync-committed to `processed_messages` before returning HTTP `200` (assuming the underlying persistent disk honors fsync), clears sender/body payload fields on completion, automatically self-heals halted senders after transient write errors (surfaced on `GET /health`), and stores per-user EN/HI/TA preferences under SHA-256 hashed sender keys (`user_languages`).
 
 ---
 
@@ -104,6 +104,9 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 | `ADMIN_PHONE` | No | - | WhatsApp number for rate-limited (1/min/type) system error alerts |
 | `DB_PATH` | No | `autocatalog.db` | SQLite path for hashed language preferences and `message.id` deduplication |
 | `SENDER_RATE_LIMIT_PER_MIN` | No | `20` | Per-sender WhatsApp message cap per minute |
+| `WEBHOOK_INGRESS_RATE_LIMIT_PER_MIN` | No | `600` | High-ceiling per-IP webhook ingress cap per minute |
+| `WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN` | No | `30` | Per-IP failed webhook auth attempts/min before pre-body `429` block |
+| `TRUST_PROXY_HEADERS` | No | `false` | Set `true` behind a single trusted reverse proxy (Render/Fly/Cloudflare) to read rightmost `X-Forwarded-For` |
 | `SIMULATOR_ENABLED` | No | `true` | Set `false` to disable `/` and `/api/simulate` for webhook-only deployments |
 | `HOST` / `PORT` | No | `0.0.0.0` / `3000` | HTTP listen address |
 

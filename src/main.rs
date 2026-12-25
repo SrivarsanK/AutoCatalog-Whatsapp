@@ -97,11 +97,15 @@ async fn main() {
         "AutoCatalog WhatsApp server listening"
     );
 
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let serve_result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
 
-    // Drain in-flight webhook workers before exiting so acknowledged messages finish cleanly.
+    // Stop recovery loops/sleeps cleanly, then drain in-flight webhook workers before exiting.
+    dispatcher.shutdown_recovery();
     if !dispatcher.drain(SHUTDOWN_DRAIN_TIMEOUT).await {
         tracing::warn!(
             timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),

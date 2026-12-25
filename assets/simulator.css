@@ -1,14 +1,14 @@
 :root {
-  --canvas: #f4f1ea;
+  --canvas: #edf1f5;
   --surface: #ffffff;
-  --surface-subtle: #faf8f4;
-  --border: #e3ddd1;
-  --ink: #1b2421;
-  --ink-muted: #55635d;
+  --surface-subtle: #f5f7fa;
+  --border: #d5dde5;
+  --ink: #141c1f;
+  --ink-muted: #3f4d52;
   --wa-header: #075e54;
-  --wa-accent: #128c7e;
-  --wa-accent-hover: #0e7368;
-  --wa-canvas: #efeae2;
+  --wa-accent: #0b6e62;
+  --wa-accent-hover: #08594f;
+  --wa-canvas: #e5edf1;
   --wa-out: #d9fdd3;
   --wa-in: #ffffff;
   --wa-card-accent: #e7f6f2;
@@ -357,7 +357,7 @@ textarea {
 
 .wa-contact span {
   font-size: 12px;
-  opacity: 0.88;
+  color: #e2f5f1;
 }
 
 .btn-ghost {

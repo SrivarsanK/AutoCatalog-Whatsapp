@@ -21,12 +21,13 @@ use autocatalog_whatsapp::http::{
     verify_webhook_signature,
 };
 use autocatalog_whatsapp::i18n::Lang;
-use autocatalog_whatsapp::rate_limit::KeyedLimiter;
+use autocatalog_whatsapp::rate_limit::{FailurePenaltyLimiter, KeyedLimiter};
 use autocatalog_whatsapp::storage::StateStore;
 use autocatalog_whatsapp::whatsapp::{
     AdminNotifier, MemoryTransport, MetaCloudTransport, OutboundReply, ReplyMode, TransportKind,
     WhatsAppTransport,
 };
+use tokio::sync::Semaphore;
 
 const PARITY_CSV: &str = "\
 sku,name,category,description,keywords
@@ -784,6 +785,9 @@ async fn webhook_routes_enforce_security_ordered_batch_and_idempotent_dedup() {
         storage,
         transport_kind: TransportKind::MetaCloud,
         dispatcher: dispatcher.clone(),
+        webhook_ingress_limiter: KeyedLimiter::per_minute(600),
+        webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
+        webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),
         simulator_limiter: KeyedLimiter::per_minute(60),
         simulator_global_limiter: KeyedLimiter::per_minute(300),
         started_at: Instant::now(),
@@ -988,6 +992,9 @@ async fn simulator_isolates_admin_alerts_and_hides_upstream_sheet_url() {
         storage,
         transport_kind: TransportKind::DryRun,
         dispatcher,
+        webhook_ingress_limiter: KeyedLimiter::per_minute(600),
+        webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
+        webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),
         simulator_limiter: KeyedLimiter::per_minute(60),
         simulator_global_limiter: KeyedLimiter::per_minute(300),
         started_at: Instant::now(),
@@ -1287,4 +1294,396 @@ async fn meta_cloud_transport_retries_transient_503_and_calls_v22() {
         captured_auth.lock().await.as_str(),
         "Bearer meta_secret_token"
     );
+}
+
+#[tokio::test]
+async fn recovered_and_live_dispatch_share_single_per_sender_quota() {
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    assert!(
+        storage
+            .enqueue_webhook_message("wamid.rec.1", "phone_1", "sender_shared", "hi", 86_400)
+            .await
+            .unwrap()
+    );
+
+    let bot = Arc::new(BotEngine::new(
+        Arc::new(CatalogStore::bundled(300)),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(1),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let transport = Arc::new(MemoryTransport::new());
+    let dispatcher =
+        WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), transport.clone(), 4);
+
+    // Recover 1 message under SENDER_RATE_LIMIT_PER_MIN=1 -> consumes the shared token!
+    assert_eq!(dispatcher.resume_pending("phone_1").await.unwrap(), 1);
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert_eq!(transport.take_replies().len(), 1);
+
+    // An immediate live message for the SAME sender within 60s MUST be rate-limited!
+    let live_same = bot
+        .handle_message("sender_shared", "hi", transport.as_ref(), None, None)
+        .await;
+    assert!(
+        live_same.rate_limited,
+        "live dispatch must observe quota consumed by recovered dispatch for the same sender"
+    );
+    assert!(transport.take_replies().is_empty());
+
+    // A distinct sender remains unaffected.
+    let live_other = bot
+        .handle_message("sender_other", "hi", transport.as_ref(), None, None)
+        .await;
+    assert!(!live_other.rate_limited);
+    assert_eq!(transport.take_replies().len(), 1);
+}
+
+#[tokio::test]
+async fn sqlite_uses_synchronous_full_and_prunes_bounded_languages_by_write_order() {
+    // 1. Verify disk-backed SQLite enforces WAL + synchronous=FULL (2) for power-loss durability.
+    let tmp = tempfile::NamedTempFile::new().expect("temp db");
+    let path = tmp.path().to_string_lossy().to_string();
+    let _disk_store = StateStore::open(&path).expect("open disk sqlite");
+
+    let conn = rusqlite::Connection::open(&path).expect("inspect pragmas");
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .expect("query journal_mode");
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    let sync_mode: i64 = conn
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .expect("query synchronous");
+    assert_eq!(
+        sync_mode, 2,
+        "PRAGMA synchronous must be FULL (2) for durable pre-ACK commits"
+    );
+    drop(conn);
+
+    // 2. Verify bounded language store survives a backward wall-clock step and preserves write order.
+    let bounded = StateStore::open_ephemeral_bounded(2).expect("bounded store");
+    bounded.set_user_language("s1", Lang::Hi).await.unwrap();
+    bounded.set_user_language("s2", Lang::Ta).await.unwrap();
+    // Refresh s1 via INSERT OR REPLACE -> s1 becomes strictly newer by rowid than s2!
+    bounded.set_user_language("s1", Lang::Hi).await.unwrap();
+    // Insert s3 -> s2 (oldest write) must be evicted while s1 and s3 survive!
+    bounded.set_user_language("s3", Lang::Ta).await.unwrap();
+
+    assert_eq!(bounded.get_user_language("s3").await.unwrap(), Lang::Ta);
+    assert_eq!(bounded.get_user_language("s1").await.unwrap(), Lang::Hi);
+    assert_eq!(
+        bounded.get_user_language("s2").await.unwrap(),
+        Lang::En,
+        "oldest written sender s2 should be evicted when cap=2"
+    );
+}
+
+#[tokio::test]
+async fn halted_sender_surfaces_on_health_and_self_heals_in_order_without_restart() {
+    let tmp = tempfile::NamedTempFile::new().expect("temp db");
+    let path = tmp.path().to_string_lossy().to_string();
+
+    let cfg = test_config_with(&[
+        ("APP_SECRET", "halt-secret"),
+        ("VERIFY_TOKEN", "halt-verify"),
+        ("WA_TOKEN", "halt-wa"),
+        ("PHONE_ID", "phone_heal"),
+        ("DB_PATH", &path),
+    ])
+    .expect("config");
+
+    let storage = StateStore::open(&path).expect("open sqlite");
+    let catalog = Arc::new(CatalogStore::bundled(300));
+    let transport = Arc::new(MemoryTransport::new());
+    let bot = Arc::new(BotEngine::new(
+        Arc::clone(&catalog),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(50),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let dispatcher =
+        WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), transport.clone(), 4)
+            .with_recovery_retry_base(Duration::from_millis(25));
+
+    let state = AppState {
+        config: Arc::new(cfg),
+        bot: Arc::clone(&bot),
+        simulator_bot: bot,
+        catalog,
+        storage: storage.clone(),
+        transport_kind: TransportKind::MetaCloud,
+        dispatcher: dispatcher.clone(),
+        webhook_ingress_limiter: KeyedLimiter::per_minute(600),
+        webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
+        webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),
+        simulator_limiter: KeyedLimiter::per_minute(60),
+        simulator_global_limiter: KeyedLimiter::per_minute(300),
+        started_at: Instant::now(),
+    };
+    let app = build_router(state);
+
+    // Block UPDATE on processed_messages so mark_message_completed fails while INSERT still works.
+    let control = rusqlite::Connection::open(&path).expect("control sqlite");
+    control
+        .execute_batch(
+            "CREATE TRIGGER fail_completion BEFORE UPDATE ON processed_messages
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated transient sqlite write failure');
+             END;",
+        )
+        .expect("create trigger");
+
+    // 1. Send msg1 ("tamil") -> reply sends, completion write fails -> sender halts.
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.heal.1".to_owned()),
+                "phone_heal",
+                "919555000111".to_owned(),
+                "tamil".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert_eq!(dispatcher.halted_sender_count(), 1);
+
+    // 2. GET /health must surface degraded status + halted_senders == 1 + pending_messages == 1.
+    let degraded_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(degraded_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let d_json: Value = serde_json::from_slice(
+        &degraded_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(d_json["status"], "degraded");
+    assert_eq!(d_json["inbox"]["halted_senders"], 1);
+    assert_eq!(d_json["inbox"]["pending_messages"], 1);
+
+    // 3. Send msg2 ("hi") while sender is halted -> persisted in SQLite, deferred behind msg1.
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.heal.2".to_owned()),
+                "phone_heal",
+                "919555000111".to_owned(),
+                "hi".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        transport.snapshot().len(),
+        1,
+        "msg2 must stay deferred while msg1 completion is blocked"
+    );
+
+    // 4. Restore SQLite writability -> in-process recovery must self-heal WITHOUT restart!
+    control
+        .execute_batch("DROP TRIGGER fail_completion;")
+        .expect("drop trigger");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if dispatcher.halted_sender_count() == 0
+            && storage.count_pending_messages().await.unwrap() == 0
+            && transport.snapshot().len() == 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(dispatcher.halted_sender_count(), 0);
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+
+    let replies = transport.take_replies();
+    assert_eq!(replies.len(), 2, "msg2 must be replayed automatically");
+    assert!(matches!(
+        &replies[1],
+        OutboundReply::Text { body, .. } if body.contains("பட்டியலுக்கு வருக")
+    ));
+
+    // 5. GET /health automatically returns 200 OK with clean inbox counters.
+    let healthy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(healthy_resp.status(), StatusCode::OK);
+    let h_json: Value =
+        serde_json::from_slice(&healthy_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(h_json["status"], "ok");
+    assert_eq!(h_json["inbox"]["halted_senders"], 0);
+    assert_eq!(h_json["inbox"]["pending_messages"], 0);
+
+    dispatcher.shutdown_recovery();
+}
+
+#[tokio::test]
+async fn pre_auth_webhook_protection_throttles_bad_ip_without_blocking_meta_shared_egress() {
+    let cfg = test_config_with(&[
+        ("APP_SECRET", "meta-app-secret"),
+        ("VERIFY_TOKEN", "meta-verify-token"),
+        ("WA_TOKEN", "meta-wa-token"),
+        ("PHONE_ID", "meta-phone-1"),
+        ("DB_PATH", ":memory:"),
+        ("TRUST_PROXY_HEADERS", "true"),
+        ("SENDER_RATE_LIMIT_PER_MIN", "1"),
+        ("WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN", "2"),
+        ("WEBHOOK_INGRESS_RATE_LIMIT_PER_MIN", "20"),
+    ])
+    .expect("config");
+
+    let catalog = Arc::new(CatalogStore::bundled(300));
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let transport = Arc::new(MemoryTransport::new());
+    let bot = Arc::new(BotEngine::new(
+        Arc::clone(&catalog),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(cfg.sender_rate_limit_per_min),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let dispatcher =
+        WebhookDispatcher::new(Arc::clone(&bot), storage.clone(), transport.clone(), 8);
+
+    let state = AppState {
+        config: Arc::new(cfg.clone()),
+        bot: Arc::clone(&bot),
+        simulator_bot: bot,
+        catalog,
+        storage,
+        transport_kind: TransportKind::MetaCloud,
+        dispatcher: dispatcher.clone(),
+        webhook_ingress_limiter: KeyedLimiter::per_minute(cfg.webhook_ingress_rate_limit_per_min),
+        webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(
+            cfg.webhook_auth_fail_limit_per_min,
+        ),
+        webhook_ingress_semaphore: Arc::new(Semaphore::new(16)),
+        simulator_limiter: KeyedLimiter::per_minute(60),
+        simulator_global_limiter: KeyedLimiter::per_minute(300),
+        started_at: Instant::now(),
+    };
+    let app = build_router(state);
+
+    // 1. Attacker IP sends 2 unsigned POSTs -> 403, then 3rd request immediately returns 429!
+    for expected in [
+        StatusCode::FORBIDDEN,
+        StatusCode::FORBIDDEN,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhook")
+                    .header("x-forwarded-for", "198.51.100.77")
+                    .body(Body::from(r#"{"entry":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+
+    // 2. Legitimate Meta shared egress IP sending for 3 DISTINCT customers succeeds even though
+    // SENDER_RATE_LIMIT_PER_MIN=1 and attacker IP is blocked!
+    for idx in 1..=3 {
+        let payload = json!({
+            "entry": [{
+                "changes": [{
+                    "value": {
+                        "metadata": { "phone_number_id": "meta-phone-1" },
+                        "messages": [{
+                            "id": format!("wamid.meta.{idx}"),
+                            "from": format!("91990000000{idx}"),
+                            "type": "text",
+                            "text": { "body": "hi" }
+                        }]
+                    }
+                }]
+            }]
+        })
+        .to_string();
+        let sig = sign_webhook_body("meta-app-secret", payload.as_bytes());
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhook")
+                    .header("x-forwarded-for", "173.252.87.10")
+                    .header("x-hub-signature-256", &sig)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert_eq!(transport.take_replies().len(), 3);
+
+    // 3. When TRUST_PROXY_HEADERS=false, spoofed X-Forwarded-For MUST NOT bypass penalty lockout.
+    let direct_cfg = test_config_with(&[
+        ("APP_SECRET", "meta-app-secret"),
+        ("VERIFY_TOKEN", "meta-verify-token"),
+        ("WA_TOKEN", "meta-wa-token"),
+        ("PHONE_ID", "meta-phone-1"),
+        ("DB_PATH", ":memory:"),
+        ("TRUST_PROXY_HEADERS", "false"),
+        ("WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN", "2"),
+    ])
+    .expect("direct config");
+    let direct_state = autocatalog_whatsapp::build_app_state(direct_cfg).expect("direct state");
+    let direct_app = build_router(direct_state);
+
+    for (spoof_ip, expected) in [
+        ("203.0.113.1", StatusCode::FORBIDDEN),
+        ("203.0.113.2", StatusCode::FORBIDDEN),
+        ("203.0.113.3", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let resp = direct_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhook")
+                    .header("x-forwarded-for", spoof_ip)
+                    .body(Body::from(r#"{"entry":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected);
+    }
 }
