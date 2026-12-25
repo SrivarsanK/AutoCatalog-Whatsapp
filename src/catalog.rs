@@ -352,12 +352,12 @@ impl CatalogStore {
                     return Ok((snapshot.items, label, Some(snapshot.revision)));
                 }
                 if let Some((url, client)) = fallback_remote {
-                    return Ok((fetch_remote_csv(url, client).await?, "remote_csv", None));
+                    return Ok((fetch_remote_csv(url, client).await?, "remote_csv", Some(0)));
                 }
                 Ok((
                     parse_catalog_csv(BUNDLED_SAMPLE_CSV)?,
                     "bundled_sample",
-                    None,
+                    Some(0),
                 ))
             }
         }
@@ -1187,7 +1187,29 @@ fn levenshtein_at_most_one(a: &str, b: &str) -> bool {
 }
 
 fn parse_price(raw: &str) -> Option<f64> {
-    let cleaned: String = raw
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    // Strip optional leading currency prefixes (including dotted `Rs.`) before extracting digits
+    // so `Rs. 899` parses as `899.0` rather than `.899`.
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = if let Some(rest) = trimmed
+        .strip_prefix('₹')
+        .or_else(|| trimmed.strip_prefix('$'))
+        .or_else(|| trimmed.strip_prefix('€'))
+        .or_else(|| trimmed.strip_prefix('£'))
+    {
+        rest.trim()
+    } else if let Some(prefix_len) = ["rs.", "rs", "inr", "usd", "eur", "gbp"]
+        .iter()
+        .find_map(|p| lower.starts_with(p).then_some(p.len()))
+    {
+        trimmed[prefix_len..].trim()
+    } else {
+        trimmed
+    };
+    let cleaned: String = stripped
         .chars()
         .filter(|c| c.is_ascii_digit() || *c == '.')
         .collect();

@@ -772,12 +772,14 @@ impl WhatsAppTransport for MemoryTransport {
     }
 }
 
-/// Rate-limited admin alert sender (max 1 WhatsApp alert per minute per error type).
+type AdminAlertCooldownKey = (Option<String>, String);
+
+/// Rate-limited admin alert sender (max 1 WhatsApp alert per minute per owner + error type).
 pub struct AdminNotifier {
     admin_phone: Option<String>,
     runtime_settings: Option<Arc<RuntimeSettings>>,
     cooldown: Duration,
-    last_sent: AsyncMutex<HashMap<String, Instant>>,
+    last_sent: AsyncMutex<HashMap<AdminAlertCooldownKey, Instant>>,
 }
 
 impl AdminNotifier {
@@ -848,18 +850,19 @@ impl AdminNotifier {
             return;
         };
 
+        let cooldown_key = (owner_phone_id.map(ToOwned::to_owned), error_type.to_owned());
         {
             let mut map = self.last_sent.lock().await;
-            if let Some(last) = map.get(error_type)
+            if let Some(last) = map.get(&cooldown_key)
                 && last.elapsed() < self.cooldown
             {
                 tracing::debug!(
                     error_type,
-                    "Skipping admin notification due to per-error-type rate limit"
+                    "Skipping admin notification due to per-owner per-error-type rate limit"
                 );
                 return;
             }
-            map.insert(error_type.to_owned(), Instant::now());
+            map.insert(cooldown_key, Instant::now());
         }
 
         let safe_detail: String = error_detail.chars().take(240).collect();

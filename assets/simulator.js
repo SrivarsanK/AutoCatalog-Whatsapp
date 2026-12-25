@@ -729,10 +729,12 @@
     return s;
   }
 
-  function syncLocalSandboxCatalogToSimulator() {
+  const MAX_SIMULATOR_BODY_BYTES = 262144;
+
+  function serializeSandboxCatalogCsv(items) {
     const header = "sku,name,category,description,keywords,price,currency,stock,image_url,upi_link";
     const lines = [header];
-    for (const p of state.inventory) {
+    for (const p of items) {
       lines.push(
         [
           p.sku,
@@ -750,7 +752,21 @@
           .join(",")
       );
     }
-    els.customCsvInput.value = lines.join("\n");
+    return lines.join("\n");
+  }
+
+  function estimateSimulateRequestBytes(csvString) {
+    const sampleEnvelope = JSON.stringify({
+      session_id: "s".repeat(48),
+      message: "m".repeat(100),
+      reply_mode: "native_meta",
+      custom_csv: csvString,
+    });
+    return new TextEncoder().encode(sampleEnvelope).length;
+  }
+
+  function syncLocalSandboxCatalogToSimulator() {
+    els.customCsvInput.value = serializeSandboxCatalogCsv(state.inventory);
     renderInventoryTable();
     renderSimulatorCatalog(state.inventory.slice(0, 50), state.inventory.length);
     els.catalogCountBadge.textContent = `${state.inventory.length} SKUs • Browser Sandbox`;
@@ -942,28 +958,39 @@
         return;
       }
       const lowerSku = payload.sku.toLowerCase();
+      const nextInventory = state.inventory.slice();
       if (isEdit) {
-        const idx = state.inventory.findIndex(
+        const idx = nextInventory.findIndex(
           (i) => i.sku.toLowerCase() === originalSku.toLowerCase()
         );
         if (idx < 0) {
           setFeedback(els.productSaveFeedback, `SKU ${originalSku} was not found.`, "err");
           return;
         }
-        const skuConflict = state.inventory.some(
+        const skuConflict = nextInventory.some(
           (i, iIdx) => iIdx !== idx && i.sku.toLowerCase() === lowerSku
         );
         if (skuConflict) {
           setFeedback(els.productSaveFeedback, `SKU ${payload.sku} already exists.`, "err");
           return;
         }
-        state.inventory[idx] = payload;
-      } else if (state.inventory.some((i) => i.sku.toLowerCase() === lowerSku)) {
+        nextInventory[idx] = payload;
+      } else if (nextInventory.some((i) => i.sku.toLowerCase() === lowerSku)) {
         setFeedback(els.productSaveFeedback, `SKU ${payload.sku} already exists.`, "err");
         return;
       } else {
-        state.inventory.push(payload);
+        nextInventory.push(payload);
       }
+      const serialized = serializeSandboxCatalogCsv(nextInventory);
+      if (estimateSimulateRequestBytes(serialized) > MAX_SIMULATOR_BODY_BYTES) {
+        setFeedback(
+          els.productSaveFeedback,
+          "Local sandbox catalog exceeds the 256 KB simulator payload limit. Set ADMIN_DASHBOARD_TOKEN to store larger catalogs in SQLite.",
+          "err"
+        );
+        return;
+      }
+      state.inventory = nextInventory;
       if (state.productDraftRevision === submittedRevision) {
         resetProductForm();
       }
@@ -1144,16 +1171,34 @@
       if (!name) continue;
       const rawPrice = get(r, idxPrice);
       let price = null;
-      if (rawPrice !== "") {
-        const cleaned = rawPrice.replace(/[₹,$]/g, "").replace(/\b(rs\.?|inr)\b/gi, "").trim();
-        const p = Number(cleaned);
-        if (Number.isFinite(p) && p >= 0) price = p;
+      if (rawPrice !== "" && !rawPrice.startsWith("-")) {
+        // Align with server parse_price (handles Rs499, Rs. 499, INR499, ₹499, 1,250.50, 499/-).
+        const cleaned = rawPrice
+          .trim()
+          .replace(/^(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp)\s*/i, "")
+          .replace(/\s*(?:\/-|rupees?|rs\.?|inr)\s*$/i, "")
+          .replace(/,/g, "")
+          .trim();
+        if (cleaned !== "" && /^\d+(?:\.\d+)?$/.test(cleaned)) {
+          const p = Number(cleaned);
+          if (Number.isFinite(p) && p >= 0) price = p;
+        }
       }
       const rawStock = get(r, idxStock);
       let stock = null;
       if (rawStock !== "") {
-        const n = Number(rawStock);
-        if (Number.isFinite(n) && Number.isInteger(n) && n >= 0) stock = n;
+        const lowerStock = rawStock.toLowerCase();
+        if (
+          lowerStock === "out" ||
+          lowerStock === "out of stock" ||
+          lowerStock === "no" ||
+          lowerStock === "false"
+        ) {
+          stock = 0;
+        } else {
+          const n = Number(rawStock);
+          if (Number.isFinite(n) && Number.isInteger(n) && n >= 0) stock = n;
+        }
       }
       items.push({
         sku: get(r, idxSku),
@@ -1204,6 +1249,7 @@
             usedSkus.add(candidate.toLowerCase());
           }
         }
+        let nextInventory;
         if (mode === "replace") {
           const deduped = [];
           const seen = new Map();
@@ -1216,18 +1262,30 @@
               deduped.push(p);
             }
           }
-          state.inventory = deduped;
+          nextInventory = deduped;
         } else {
+          nextInventory = state.inventory.slice();
           for (const p of parsed) {
             const key = p.sku.toLowerCase();
-            const existingIdx = state.inventory.findIndex((i) => i.sku.toLowerCase() === key);
+            const existingIdx = nextInventory.findIndex((i) => i.sku.toLowerCase() === key);
             if (existingIdx >= 0) {
-              state.inventory[existingIdx] = p;
+              nextInventory[existingIdx] = p;
             } else {
-              state.inventory.push(p);
+              nextInventory.push(p);
             }
           }
         }
+        const serialized = serializeSandboxCatalogCsv(nextInventory);
+        const estimatedBytes = estimateSimulateRequestBytes(serialized);
+        if (estimatedBytes > MAX_SIMULATOR_BODY_BYTES) {
+          setFeedback(
+            els.csvImportFeedback,
+            `Expanded CSV (${Math.ceil(estimatedBytes / 1024)} KB) exceeds the 256 KB browser simulator limit. Import fewer products or set ADMIN_DASHBOARD_TOKEN to store up to 500 SKUs in SQLite.`,
+            "err"
+          );
+          return;
+        }
+        state.inventory = nextInventory;
         syncLocalSandboxCatalogToSimulator();
         setFeedback(
           els.csvImportFeedback,

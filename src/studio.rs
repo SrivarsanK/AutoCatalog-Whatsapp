@@ -394,63 +394,77 @@ async fn update_whatsapp_settings_handler(
         return resp;
     }
 
+    // Run SQLite settings persistence + atomic fence/publish/recovery handoff inside a spawned
+    // cancel-safe task so an HTTP client disconnect mid-save can never commit SQLite settings
+    // without also publishing them in memory and applying the matching recovery transition.
+    let settings = Arc::clone(&state.studio.settings);
+    let storage = state.storage.clone();
     let dispatcher_prep = state.dispatcher.clone();
     let dispatcher_commit = state.dispatcher.clone();
 
-    let result = state
-        .studio
-        .settings
-        .update_whatsapp_coordinated(
-            &state.storage,
-            patch,
-            move |transition| {
-                let dispatcher = dispatcher_prep.clone();
-                let activating_live_owner = transition.next_live
-                    && (!transition.prev_live
-                        || transition.prev_phone_id != transition.next_phone_id);
-                let next_phone_id = transition.next_phone_id.clone();
-                async move {
-                    if activating_live_owner && let Some(ref owner_pid) = next_phone_id {
-                        let pending = dispatcher.inspect_live_recovery_pending(owner_pid).await?;
-                        Ok(pending)
-                    } else {
-                        Ok(0usize)
+    let result = match tokio::spawn(async move {
+        settings
+            .update_whatsapp_coordinated(
+                &storage,
+                patch,
+                move |transition| {
+                    let dispatcher = dispatcher_prep.clone();
+                    let activating_live_owner = transition.next_live
+                        && (!transition.prev_live
+                            || transition.prev_phone_id != transition.next_phone_id);
+                    let next_phone_id = transition.next_phone_id.clone();
+                    async move {
+                        if activating_live_owner && let Some(ref owner_pid) = next_phone_id {
+                            let pending =
+                                dispatcher.inspect_live_recovery_pending(owner_pid).await?;
+                            Ok(pending)
+                        } else {
+                            Ok(0usize)
+                        }
                     }
-                }
-            },
-            move |transition, pending, publish| {
-                let activating_live_owner = transition.next_live
-                    && (!transition.prev_live
-                        || transition.prev_phone_id != transition.next_phone_id);
-                let deactivating_live = transition.prev_live && !transition.next_live;
+                },
+                move |transition, pending, publish| {
+                    let activating_live_owner = transition.next_live
+                        && (!transition.prev_live
+                            || transition.prev_phone_id != transition.next_phone_id);
+                    let deactivating_live = transition.prev_live && !transition.next_live;
 
-                // Raise or cancel generation-fenced recovery BEFORE publishing new live settings
-                // (while still holding settings.mutation_lock) so overlapping saves can never let
-                // an older recovery task clear a newer fence or open intake prematurely.
-                let fence_gen = if activating_live_owner {
-                    if pending > 0 {
+                    // Always run a fenced post-publication recovery scan whenever activating a
+                    // live owner (even if the pre-persist count was 0, because a delayed webhook
+                    // could commit while settings persistence awaits) so no pending row can ever
+                    // be stranded. Raise/cancel generation fence BEFORE publishing new settings.
+                    let fence_gen = if activating_live_owner {
                         Some(dispatcher_commit.raise_recovery_fence())
-                    } else {
+                    } else if deactivating_live {
                         dispatcher_commit.cancel_active_recovery();
                         None
+                    } else {
+                        None
+                    };
+
+                    publish();
+
+                    if let (Some(recovery_gen), Some(owner_pid)) =
+                        (fence_gen, transition.next_phone_id.as_deref())
+                    {
+                        dispatcher_commit.spawn_fenced_recovery(owner_pid, pending, recovery_gen);
                     }
-                } else if deactivating_live {
-                    dispatcher_commit.cancel_active_recovery();
-                    None
-                } else {
-                    None
-                };
-
-                publish();
-
-                if let (Some(recovery_gen), Some(owner_pid)) =
-                    (fence_gen, transition.next_phone_id.as_deref())
-                {
-                    dispatcher_commit.spawn_fenced_recovery(owner_pid, pending, recovery_gen);
-                }
-            },
-        )
-        .await;
+                },
+            )
+            .await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(error = %err, "WhatsApp settings save task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to save WhatsApp settings" })),
+            )
+                .into_response();
+        }
+    };
 
     match result {
         Ok((view, transition)) => {

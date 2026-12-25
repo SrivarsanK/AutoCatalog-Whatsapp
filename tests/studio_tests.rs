@@ -1670,6 +1670,218 @@ async fn reactivation_recovery_never_duplicates_active_send_and_fences_overlappi
     );
 }
 
+#[tokio::test]
+async fn admin_alert_cooldown_is_scoped_per_owner_and_simulator_ai_shares_external_test_quota() {
+    use autocatalog_whatsapp::settings::{RuntimeSettings, WhatsAppSettingsPatch};
+    use autocatalog_whatsapp::storage::StateStore;
+    use autocatalog_whatsapp::whatsapp::{AdminNotifier, MemoryTransport, TransportKind};
+
+    // Part A: Per-owner cooldown isolation on AdminNotifier.
+    let cfg = config_with(&[
+        ("APP_SECRET", "sec"),
+        ("VERIFY_TOKEN", "ver"),
+        ("WA_TOKEN", "mock_token_a"),
+        ("PHONE_ID", "phone_A"),
+        ("ADMIN_PHONE", "919999000011"),
+        ("DB_PATH", ":memory:"),
+    ]);
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let settings = Arc::new(
+        RuntimeSettings::load(&cfg, &storage, TransportKind::MetaCloud).expect("settings"),
+    );
+    let admin =
+        AdminNotifier::with_cooldown(Some("919999000011".to_owned()), Duration::from_secs(300))
+            .with_runtime_settings(Arc::clone(&settings));
+    let mem = MemoryTransport::new();
+
+    // Owner A fires StorageError alert (sent) -> second A alert suppressed by A's cooldown.
+    admin
+        .notify_for_owner(Some("phone_A"), "StorageError", "err A1", &mem)
+        .await;
+    admin
+        .notify_for_owner(Some("phone_A"), "StorageError", "err A2", &mem)
+        .await;
+    assert_eq!(mem.snapshot().len(), 1);
+
+    // Switch to Owner B -> Owner B's first StorageError alert MUST NOT be suppressed by A!
+    settings
+        .update_whatsapp(
+            &storage,
+            WhatsAppSettingsPatch {
+                phone_id: Some("phone_B".to_owned()),
+                wa_token: Some("mock_token_b".to_owned()),
+                admin_phone: Some("919999000022".to_owned()),
+                live_mode: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("switch to phone_B");
+
+    admin
+        .notify_for_owner(Some("phone_B"), "StorageError", "err B1", &mem)
+        .await;
+    assert_eq!(
+        mem.snapshot().len(),
+        2,
+        "owner B must have an independent alert cooldown from owner A"
+    );
+
+    // Part B: Authorized POST /api/simulate shares the 12/min Studio external-test limiter
+    // with POST /api/ai/test so simulator Gemini usage cannot bypass Studio quota.
+    let mock_state = MockGeminiState::default();
+    let call_count = Arc::clone(&mock_state.call_count);
+    let mock_gemini = Router::new()
+        .route(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            post(|AxumState(st): AxumState<MockGeminiState>| async move {
+                st.call_count.fetch_add(1, Ordering::SeqCst);
+                let content = json!({
+                    "reply_message": "Great cotton kurti option!",
+                    "recommended_skus": ["SKU-101"],
+                    "detected_language": "en"
+                })
+                .to_string();
+                (
+                    StatusCode::OK,
+                    JsonResponse(json!({
+                        "candidates": [{ "content": { "parts": [{ "text": content }] } }]
+                    })),
+                )
+            }),
+        )
+        .with_state(mock_state);
+    let gemini_base = spawn_mock_server(mock_gemini).await;
+
+    let sim_cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ADMIN_DASHBOARD_TOKEN", "quota-admin-tok"),
+        ("GEMINI_API_BASE", &gemini_base),
+        ("GEMINI_API_KEY", "mock_gemini_quota_key_1234"),
+    ]);
+    let app = build_router(build_app_state(sim_cfg).expect("state"));
+
+    // Exhaust all 12 external-test slots via POST /api/ai/test.
+    for _ in 0..12 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/test")
+                    .header("x-admin-token", "quota-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"query":"cotton kurti"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert_eq!(call_count.load(Ordering::SeqCst), 12);
+
+    // Next authorized POST /api/simulate MUST respect the shared external-test limit (no 13th
+    // Gemini call) and fall back cleanly to deterministic search!
+    let sim_after_limit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/simulate")
+                .header("x-admin-token", "quota-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "session_id": "quota-sess",
+                        "message": "kurti under 500"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sim_after_limit.status(), StatusCode::OK);
+    let body = body_json(sim_after_limit).await;
+    assert_eq!(body["ai_used"], false);
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        12,
+        "simulator Gemini requests must honor the shared 12/min external-test rate limiter"
+    );
+    assert_eq!(body["matched_count"], 1);
+}
+
+#[tokio::test]
+async fn managed_catalog_revision_fence_rejects_stale_uninitialized_fallback() {
+    use autocatalog_whatsapp::catalog::{CatalogStore, Product};
+    use autocatalog_whatsapp::storage::StateStore;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let en = Arc::clone(&entered);
+    let rel = Arc::clone(&release);
+
+    let slow_sheet = Router::new().route(
+        "/slow.csv",
+        get(move || {
+            let en = Arc::clone(&en);
+            let rel = Arc::clone(&rel);
+            async move {
+                en.notify_one();
+                rel.notified().await;
+                "sku,name,price,currency\nOLD-1,Stale Sheet Item,100,INR\n"
+            }
+        }),
+    );
+    let base = spawn_mock_server(slow_sheet).await;
+
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let client = autocatalog_whatsapp::build_http_client().expect("http");
+    let catalog = Arc::new(CatalogStore::managed(
+        storage.clone(),
+        Some((format!("{base}/slow.csv"), client)),
+        300,
+    ));
+
+    // Start initial fetch while SQLite managed catalog is uninitialized (triggers slow fallback).
+    let cat_task = Arc::clone(&catalog);
+    let fetch_handle = tokio::spawn(async move { cat_task.fetch_catalog().await });
+    entered.notified().await;
+
+    // Concurrently commit a managed SQLite CSV replacement (revision >= 1) and publish cache!
+    let imported = Product {
+        sku: "NEW-1".to_owned(),
+        name: "Fresh SQLite Item".to_owned(),
+        category: "Home".to_owned(),
+        description: String::new(),
+        keywords: "fresh".to_owned(),
+        price: Some(299.0),
+        currency: "INR".to_owned(),
+        stock: Some(5),
+        image_url: None,
+        upi_link: None,
+    };
+    let (_, snap) = storage
+        .replace_all_catalog_items(vec![imported])
+        .await
+        .expect("replace");
+    assert!(snap.revision >= 1);
+    catalog
+        .replace_cached_products_at_revision(snap.items, "sqlite_managed", snap.revision)
+        .await;
+
+    // Release slow fallback fetch (loaded_revision = Some(0)) -> revision fence MUST reject it!
+    release.notify_one();
+    let outcome = fetch_handle.await.expect("join").expect("fetch ok");
+    assert_eq!(outcome.products.len(), 1);
+    assert_eq!(
+        outcome.products[0].sku, "NEW-1",
+        "stale uninitialized fallback (rev 0) must never overwrite committed managed revision"
+    );
+}
+
 #[derive(Clone)]
 struct JsonResponse(Value);
 

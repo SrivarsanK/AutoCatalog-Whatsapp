@@ -182,6 +182,7 @@ impl BotEngine {
             catalog_override,
             context,
             true,
+            None,
         )
         .await
     }
@@ -197,6 +198,7 @@ impl BotEngine {
         catalog_override: Option<&[Product]>,
         context: DispatchContext,
         allow_ai: bool,
+        external_ai_quota: Option<(&KeyedLimiter, &str)>,
     ) -> BotOutcome {
         let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode());
 
@@ -402,6 +404,13 @@ impl BotEngine {
                 if !allow_ai {
                     ai_fallback_reason = Some(
                         "Unlock Studio with ADMIN_DASHBOARD_TOKEN to invoke live Gemini AI in the simulator"
+                            .to_owned(),
+                    );
+                } else if let Some((limiter, client_key)) = external_ai_quota
+                    && !limiter.check(client_key)
+                {
+                    ai_fallback_reason = Some(
+                        "External AI test rate limit exceeded; served deterministic catalog match"
                             .to_owned(),
                     );
                 } else {

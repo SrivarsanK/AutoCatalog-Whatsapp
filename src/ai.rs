@@ -617,8 +617,29 @@ fn mask_allowed_skus(text: &str, allowed_skus: &HashSet<String>) -> String {
     chars.into_iter().collect()
 }
 
+fn is_sku_like_candidate(tok: &str) -> bool {
+    if tok.len() < 4 || !tok.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if tok.to_ascii_uppercase().starts_with("SKU") {
+        return true;
+    }
+    if let Some((prefix, suffix)) = tok.split_once('-')
+        && (2..=8).contains(&prefix.len())
+        && prefix.chars().all(|c| c.is_ascii_alphabetic())
+        && suffix.chars().any(|c| c.is_ascii_digit())
+        && !matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "under" | "below" | "only" | "rs" | "inr"
+        )
+    {
+        return true;
+    }
+    false
+}
+
 /// Extract SKU-like identifiers from free-form model prose independently of `recommended_skus`
-/// (catches patterns like `SKU-FAKE-999`, `SKU-101.fake`, `SKU999`, `ITEM-42`, `PROD-10`).
+/// (catches patterns like `SKU-FAKE-999`, `SKU-101.fake`, `e.g.SKU-FAKE-999`, `SKU999`, `ITEM-42`).
 fn extract_sku_like_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_tok in text.split(|c: char| !is_sku_token_char(c)) {
@@ -626,25 +647,18 @@ fn extract_sku_like_tokens(text: &str) -> Vec<String> {
         if tok.len() < 4 {
             continue;
         }
-        let upper = tok.to_ascii_uppercase();
-        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
-        if !has_digit {
-            continue;
-        }
-        if upper.starts_with("SKU") {
+        if is_sku_like_candidate(tok) {
             out.push(tok.to_owned());
             continue;
         }
-        if let Some((prefix, suffix)) = tok.split_once('-')
-            && (2..=8).contains(&prefix.len())
-            && prefix.chars().all(|c| c.is_ascii_alphabetic())
-            && suffix.chars().any(|c| c.is_ascii_digit())
-            && !matches!(
-                prefix.to_ascii_lowercase().as_str(),
-                "under" | "below" | "only" | "rs" | "inr"
-            )
-        {
-            out.push(tok.to_owned());
+        // Also inspect suffixes starting after internal `.` boundaries (e.g. `e.g.SKU-FAKE-999`)
+        // so abbreviation periods cannot hide invented SKU identifiers.
+        for (dot_idx, _) in tok.match_indices('.') {
+            let suffix = tok[dot_idx + 1..].trim_matches(|c| matches!(c, '-' | '_' | '.'));
+            if is_sku_like_candidate(suffix) {
+                out.push(suffix.to_owned());
+                break;
+            }
         }
     }
     out
@@ -681,6 +695,21 @@ fn has_unverified_price_claim(
             .collect::<String>()
             .to_ascii_lowercase();
 
+        // Strip optional immediate unit suffix right after the number (e.g. `/-`, `रुपये`)
+        // so direct post-amount price cues like `₹500 में` match while later clauses/sentences
+        // such as `Under ₹500. यह बजट में फिट है।` are never misclassified as product prices.
+        let mut immediate_after = after.trim_start();
+        for unit in ["/-", "रुपये", "रुपए", "रूपये", "rupees", "rupee", "rs."]
+        {
+            if let Some(rest) = immediate_after.strip_prefix(unit) {
+                immediate_after = rest.trim_start();
+                break;
+            }
+        }
+        let is_direct_after_price_cue = ["में", "की कीमत", "का है", "की है", "க்கு மட்டும்"]
+            .iter()
+            .any(|cue| immediate_after.starts_with(cue));
+
         let is_price_attribution_cue = [
             "for ",
             "at ",
@@ -701,9 +730,7 @@ fn has_unverified_price_claim(
         ]
         .iter()
         .any(|cue| before.ends_with(cue) || before.contains(cue))
-            || [" में", " की कीमत", "க்கு மட்டும்"]
-                .iter()
-                .any(|cue| after.contains(cue));
+            || is_direct_after_price_cue;
 
         let is_budget_phrase = !is_price_attribution_cue
             && ([
@@ -1218,6 +1245,55 @@ mod tests {
             70,
         );
         assert!(invented_suffix.price_check_rewritten);
+
+        // 8. Invented SKU right after abbreviation period (e.g. `Try e.g.SKU-FAKE-999.`) -> caught!
+        let abbrev_invented = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "Try e.g.SKU-FAKE-999.".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("en".to_owned()),
+            },
+            &catalog,
+            "cotton kurti",
+            Lang::En,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            70,
+        );
+        assert!(abbrev_invented.price_check_rewritten);
+
+        // 9. Hindi `में` in a later sentence (`Under ₹500. यह बजट में फिट है।`) must NOT falsify
+        //    the preceding budget phrase, while direct `₹500 में` is still rejected!
+        let budget_next_sentence = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "Under ₹500. यह बजट में फिट है।".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("hi".to_owned()),
+            },
+            &catalog,
+            "kurti under 500",
+            Lang::Hi,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            70,
+        );
+        assert!(!budget_next_sentence.price_check_rewritten);
+        assert!(budget_next_sentence.intro_message.contains("Under ₹500."));
+
+        let direct_hindi_price = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "यह कुर्ती ₹500 में उपलब्ध है।".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("hi".to_owned()),
+            },
+            &catalog,
+            "500 के अंदर कुर्ती दिखाओ",
+            Lang::Hi,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            70,
+        );
+        assert!(direct_hindi_price.price_check_rewritten);
     }
 
     #[test]

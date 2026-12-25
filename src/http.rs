@@ -470,28 +470,25 @@ impl WebhookDispatcher {
             return;
         }
 
-        // Never enqueue a duplicate copy of a message still owned by an active worker.
-        {
-            let active = self
-                .active_message_ids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if active.contains(&item.message_id) {
-                return;
-            }
-        }
-
+        // Claim active_message_ids BEFORE calling try_send so an existing worker can never pop,
+        // defer, and release the ID before it is registered (which would orphan the claim).
         if let Some(tx) = queues.get(&sender).cloned() {
+            {
+                let mut active = self
+                    .active_message_ids
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !active.insert(item.message_id.clone()) {
+                    return;
+                }
+            }
             match tx.try_send(item.clone()) {
                 Ok(()) => {
-                    self.active_message_ids
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(item.message_id);
                     self.in_flight.fetch_add(1, Ordering::SeqCst);
                     return;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.release_active_message(&item.message_id);
                     // Row is already durably pending in SQLite: halt this (owner, sender) and
                     // schedule bounded FIFO replay once in-flight items drain.
                     let newly_halted = {
@@ -524,6 +521,7 @@ impl WebhookDispatcher {
                     return;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.release_active_message(&item.message_id);
                     // Worker exited cleanly; fall through to spawn a fresh bounded worker.
                 }
             }
@@ -875,34 +873,43 @@ impl WebhookDispatcher {
                     // fenced replay finishes and will load this row from SQLite in FIFO order.
                     return RecoveryDispatchStatus::DeferredToHalted;
                 }
-                {
-                    let active = self
-                        .active_message_ids
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if active.contains(&item.message_id) {
-                        // Original worker still owns this message; wait for it to finish before
-                        // re-checking SQLite so an active send is never duplicated!
-                        return RecoveryDispatchStatus::AlreadyActive;
+                if let Some(tx) = queues.get(&sender).cloned() {
+                    // Claim active_message_ids BEFORE calling try_send so an existing worker can
+                    // never pop, defer, and release the ID before it is registered.
+                    {
+                        let mut active = self
+                            .active_message_ids
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if !active.insert(item.message_id.clone()) {
+                            return RecoveryDispatchStatus::AlreadyActive;
+                        }
                     }
-                }
-                if let Some(tx) = queues.get(&sender) {
                     match tx.try_send(item.clone()) {
                         Ok(()) => {
-                            self.active_message_ids
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .insert(item.message_id);
                             self.in_flight.fetch_add(1, Ordering::SeqCst);
                             return RecoveryDispatchStatus::Dispatched;
                         }
-                        Err(mpsc::error::TrySendError::Full(_)) => Some(tx.clone()),
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            self.release_active_message(&item.message_id);
+                            Some(tx)
+                        }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
+                            self.release_active_message(&item.message_id);
                             self.insert_and_spawn_worker(&mut queues, sender.clone(), vec![item]);
                             return RecoveryDispatchStatus::Dispatched;
                         }
                     }
                 } else {
+                    {
+                        let active = self
+                            .active_message_ids
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if active.contains(&item.message_id) {
+                            return RecoveryDispatchStatus::AlreadyActive;
+                        }
+                    }
                     self.insert_and_spawn_worker(&mut queues, sender.clone(), vec![item]);
                     return RecoveryDispatchStatus::Dispatched;
                 }
@@ -1046,17 +1053,31 @@ impl WebhookDispatcher {
                 }
             }
 
-            // If live delivery was paused or active phone_id switched away from `owner_phone_id`,
-            // release the halt entry cleanly; unfinished rows stay durably pending in SQLite for
-            // future reactivation under `owner_phone_id`.
-            if let Err(err) = self.transport.check_owner_active(&owner_phone_id)
-                && err.is_deferred_ownership()
-            {
-                self.halted_senders
+            // Serialize inactive-exit cleanup under the `halted_senders` lock against concurrent
+            // reactivation: only remove `halt_key` and exit if NO fenced recovery is active AND
+            // `owner_phone_id` is still inactive while holding `halted_senders`.
+            let should_exit_inactive = {
+                let mut halted = self
+                    .halted_senders
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&halt_key);
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !self.is_startup_replaying()
+                    && self
+                        .transport
+                        .check_owner_active(&owner_phone_id)
+                        .is_err_and(|err| err.is_deferred_ownership())
+                {
+                    halted.remove(&halt_key);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_exit_inactive {
                 return;
+            }
+            if self.is_startup_replaying() {
+                continue;
             }
 
             // Never replay while an earlier worker for this sender is still draining its
@@ -1403,12 +1424,51 @@ impl WebhookDispatcher {
             for (rowid, msg) in chunk {
                 after_rowid = rowid;
                 let msg_id = msg.message_id.clone();
+
+                // 1. Check active_message_ids FIRST (strictly before reading SQLite status) so a
+                //    message still owned by an existing worker is deferred to the active wait loop.
+                let is_active = self
+                    .active_message_ids
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&msg_id);
+                if is_active {
+                    skipped_active_ids.push(msg_id);
+                    continue;
+                }
+
+                // 2. Re-verify persisted status in SQLite after confirming no active worker holds
+                //    this ID: workers release `active_message_ids` strictly AFTER persisting
+                //    completion, so any row finished between `load_pending_messages_chunk` and now
+                //    returns `Ok(None)` and is never sent a second time.
+                let fresh_msg = match self
+                    .storage
+                    .load_pending_message_by_id(phone_id, &msg_id)
+                    .await
+                {
+                    Ok(Some(row)) => row,
+                    Ok(None) => continue,
+                    Err(err) if retry_chunk_errors => {
+                        if !self.is_recovery_superseded(expected_gen) {
+                            self.startup_recovery_error.store(true, Ordering::SeqCst);
+                        }
+                        tracing::error!(
+                            error = %err,
+                            message_id = %msg_id,
+                            "Failed to verify initial recovery row status in SQLite; retrying"
+                        );
+                        skipped_active_ids.push(msg_id);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+
                 match self
                     .dispatch_recovered_awaiting_capacity(
-                        msg.message_id,
+                        fresh_msg.message_id,
                         phone_id.to_owned(),
-                        msg.sender,
-                        msg.text,
+                        fresh_msg.sender,
+                        fresh_msg.text,
                         &mut shutdown_rx,
                         expected_gen,
                     )
@@ -2315,9 +2375,11 @@ async fn simulate_handler(
     };
 
     // Only Studio-authorized admins (valid ADMIN_DASHBOARD_TOKEN + same-origin CSRF check) may
-    // trigger external Gemini API calls from the public simulator endpoint; unauthenticated
-    // visitors always receive fast deterministic catalog matches without consuming Gemini quota.
+    // trigger external Gemini API calls from the public simulator endpoint, and those calls share
+    // the exact Studio `test_action_limiter` (12/min per IP) bucket with `POST /api/ai/test`.
     let allow_ai = crate::studio::is_studio_admin_authorized(&state, &extensions, &headers);
+    let external_ai_quota =
+        allow_ai.then_some((&state.studio.test_action_limiter, client_key.as_str()));
     let mem_transport = MemoryTransport::new();
     let outcome = state
         .simulator_bot
@@ -2330,6 +2392,7 @@ async fn simulate_handler(
             parsed_custom_catalog.as_deref(),
             DispatchContext::Simulated,
             allow_ai,
+            external_ai_quota,
         )
         .await;
 
