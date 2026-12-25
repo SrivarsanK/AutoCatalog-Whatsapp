@@ -1342,8 +1342,9 @@ async fn recovered_and_live_dispatch_share_single_per_sender_quota() {
 }
 
 #[tokio::test]
-async fn sqlite_uses_synchronous_full_and_prunes_bounded_languages_by_write_order() {
-    // 1. Verify disk-backed SQLite enforces WAL + synchronous=FULL (2) for power-loss durability.
+async fn sqlite_uses_wal_and_prunes_bounded_languages_by_write_order() {
+    // 1. Verify disk-backed SQLite persists WAL mode (connection-local PRAGMA synchronous = FULL
+    //    is verified directly on StateStore.conn inside storage::tests).
     let tmp = tempfile::NamedTempFile::new().expect("temp db");
     let path = tmp.path().to_string_lossy().to_string();
     let _disk_store = StateStore::open(&path).expect("open disk sqlite");
@@ -1353,13 +1354,6 @@ async fn sqlite_uses_synchronous_full_and_prunes_bounded_languages_by_write_orde
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .expect("query journal_mode");
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
-    let sync_mode: i64 = conn
-        .query_row("PRAGMA synchronous", [], |r| r.get(0))
-        .expect("query synchronous");
-    assert_eq!(
-        sync_mode, 2,
-        "PRAGMA synchronous must be FULL (2) for durable pre-ACK commits"
-    );
     drop(conn);
 
     // 2. Verify bounded language store survives a backward wall-clock step and preserves write order.
@@ -1686,4 +1680,250 @@ async fn pre_auth_webhook_protection_throttles_bad_ip_without_blocking_meta_shar
             .unwrap();
         assert_eq!(resp.status(), expected);
     }
+
+    // 4. Verify CLIENT_IP_HEADER (e.g. Render/Cloudflare True-Client-IP) takes precedence over
+    // X-Forwarded-For proxy hops when TRUST_PROXY_HEADERS=true, and invalid headers fail closed.
+    assert!(matches!(
+        test_config_with(&[
+            ("SIMULATOR_ONLY", "true"),
+            ("CLIENT_IP_HEADER", "bad header!"),
+        ]),
+        Err(ConfigError::InvalidValue {
+            key: "CLIENT_IP_HEADER",
+            ..
+        })
+    ));
+
+    let render_cfg = test_config_with(&[
+        ("APP_SECRET", "meta-app-secret"),
+        ("VERIFY_TOKEN", "meta-verify-token"),
+        ("WA_TOKEN", "meta-wa-token"),
+        ("PHONE_ID", "meta-phone-1"),
+        ("DB_PATH", ":memory:"),
+        ("TRUST_PROXY_HEADERS", "true"),
+        ("CLIENT_IP_HEADER", "true-client-ip"),
+        ("WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN", "2"),
+    ])
+    .expect("render proxy config");
+    let render_state = autocatalog_whatsapp::build_app_state(render_cfg).expect("render state");
+    let render_app = build_router(render_state);
+
+    // Attacker sends bad requests behind shared Cloudflare proxy hop in XFF: blocked by True-Client-IP.
+    for expected in [
+        StatusCode::FORBIDDEN,
+        StatusCode::FORBIDDEN,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let resp = render_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhook")
+                    .header("x-forwarded-for", "198.51.100.77, 172.70.1.5")
+                    .header("true-client-ip", "198.51.100.77")
+                    .body(Body::from(r#"{"entry":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+
+    // Legitimate Meta request through the EXACT SAME shared proxy hop (172.70.1.5 in XFF) passes!
+    let valid_payload = r#"{"entry":[]}"#;
+    let valid_sig = sign_webhook_body("meta-app-secret", valid_payload.as_bytes());
+    let meta_resp = render_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhook")
+                .header("x-forwarded-for", "173.252.87.10, 172.70.1.5")
+                .header("true-client-ip", "173.252.87.10")
+                .header("x-hub-signature-256", &valid_sig)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(valid_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn idless_messages_persist_in_fifo_order_and_worker_replacement_preserves_recovery_interval()
+{
+    let tmp = tempfile::NamedTempFile::new().expect("temp db");
+    let path = tmp.path().to_string_lossy().to_string();
+    let storage = StateStore::open(&path).expect("open sqlite");
+
+    // 1. Persist ID-bearing A ("hindi"), ID-less B ("tamil"), and ID-bearing C ("hi") while
+    // A's completion write fails -> self-healing must preserve A -> B -> C FIFO order (replying in Tamil!).
+    let control = rusqlite::Connection::open(&path).expect("control conn");
+    control
+        .execute_batch(
+            "CREATE TRIGGER fail_upd BEFORE UPDATE ON processed_messages
+             BEGIN
+                 SELECT RAISE(ABORT, 'transient completion write failure');
+             END;",
+        )
+        .expect("create fail_upd trigger");
+
+    let bot = Arc::new(BotEngine::new(
+        Arc::new(CatalogStore::bundled(300)),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::with_interval(Duration::from_millis(80)),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let transport = Arc::new(MemoryTransport::new());
+    let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport.clone(), 4)
+        .with_recovery_retry_base(Duration::from_millis(20));
+
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.ord.a".to_owned()),
+                "phone_ord",
+                "919666000111".to_owned(),
+                "hindi".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert_eq!(dispatcher.halted_sender_count(), 1);
+
+    // Enqueue ID-less B ("tamil") then ID-bearing C ("hi") while sender is halted!
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                None,
+                "phone_ord",
+                "919666000111".to_owned(),
+                "tamil".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.ord.c".to_owned()),
+                "phone_ord",
+                "919666000111".to_owned(),
+                "hi".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    // All 3 rows (A + surrogate B + C) are durably persisted in SQLite!
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 3);
+
+    let heal_start = Instant::now();
+    control
+        .execute_batch("DROP TRIGGER fail_upd;")
+        .expect("drop trigger");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if dispatcher.halted_sender_count() == 0
+            && storage.count_pending_messages().await.unwrap() == 0
+            && transport.snapshot().len() == 3
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert_eq!(dispatcher.halted_sender_count(), 0);
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+    assert!(
+        heal_start.elapsed() >= Duration::from_millis(75),
+        "recovered B and C must observe the configured 80ms recovery interval"
+    );
+
+    let replies = transport.take_replies();
+    assert_eq!(replies.len(), 3);
+    assert!(matches!(
+        &replies[2],
+        OutboundReply::Text { body, .. } if body.contains("பட்டியலுக்கு வருக")
+    ));
+
+    // 2. Verify recovery send-completion timestamp survives worker replacement when a Recovered
+    //    message itself halts on completion write and self-heals into a replacement worker!
+    let tmp2 = tempfile::NamedTempFile::new().expect("temp db 2");
+    let path2 = tmp2.path().to_string_lossy().to_string();
+    let storage2 = StateStore::open(&path2).expect("open sqlite 2");
+    assert!(
+        storage2
+            .enqueue_webhook_message("wamid.rep.1", "phone_rep", "919666000222", "hi", 86_400)
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage2
+            .enqueue_webhook_message("wamid.rep.2", "phone_rep", "919666000222", "hi", 86_400)
+            .await
+            .unwrap()
+    );
+
+    let control2 = rusqlite::Connection::open(&path2).expect("control conn 2");
+    control2
+        .execute_batch(
+            "CREATE TRIGGER fail_upd2 BEFORE UPDATE ON processed_messages
+             BEGIN
+                 SELECT RAISE(ABORT, 'block first recovered completion');
+             END;",
+        )
+        .expect("create fail_upd2 trigger");
+
+    // per_minute(60) has burst=60 and recovery_gap=1000ms: even after ~500ms of completion retries,
+    // ~500ms of interval remains, so ONLY persisted last_recovered_sends prevents an immediate burst!
+    let bot2 = Arc::new(BotEngine::new(
+        Arc::new(CatalogStore::bundled(300)),
+        storage2.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(60),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let transport2 = Arc::new(MemoryTransport::new());
+    let dispatcher2 = WebhookDispatcher::new(bot2, storage2.clone(), transport2.clone(), 4)
+        .with_recovery_retry_base(Duration::from_millis(15));
+
+    let first_start = Instant::now();
+    assert_eq!(dispatcher2.resume_pending("phone_rep").await.unwrap(), 2);
+    // Wait until msg 1 sends and halts (fail_upd2 blocks its completion after ~500ms retries).
+    assert!(dispatcher2.drain(Duration::from_secs(3)).await);
+    assert_eq!(dispatcher2.halted_sender_count(), 1);
+    assert_eq!(transport2.snapshot().len(), 1);
+
+    // Restore DB immediately -> replacement worker for msg 2 MUST wait the remaining ~500ms!
+    control2
+        .execute_batch("DROP TRIGGER fail_upd2;")
+        .expect("drop fail_upd2");
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline2 {
+        if dispatcher2.halted_sender_count() == 0
+            && storage2.count_pending_messages().await.unwrap() == 0
+            && transport2.snapshot().len() == 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(transport2.take_replies().len(), 2);
+    assert!(
+        first_start.elapsed() >= Duration::from_millis(950),
+        "replacement worker must honor persisted 1000ms recovery interval even with burst=60"
+    );
+
+    dispatcher.shutdown_recovery();
+    dispatcher2.shutdown_recovery();
 }

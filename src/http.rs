@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
@@ -43,10 +43,11 @@ const SIMULATOR_CSP: &str = "default-src 'none'; script-src 'self'; style-src 's
 const COMPLETION_RETRY_BACKOFFS_MS: [u64; 3] = [50, 150, 300];
 const DEFAULT_RECOVERY_RETRY_BASE: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_TRACKED_RECOVERY_TIMESTAMPS: usize = 1_024;
 
 #[derive(Debug, Clone)]
 struct QueuedMessage {
-    message_id: Option<String>,
+    message_id: String,
     owner_phone_id: String,
     sender: String,
     text: String,
@@ -57,9 +58,9 @@ struct QueuedMessage {
 /// durable SQLite `pending -> completed` recovery, in-process self-healing after
 /// transient completion-write failures, and graceful shutdown draining.
 ///
-/// Inbox contract: once a message finishes handling (including Meta Cloud transport retries
-/// and localized fallback attempts), it is marked `completed` and cleared so terminal
-/// recipient errors cannot trigger infinite restart loops.
+/// Inbox contract: every accepted message (including ID-less payloads via a durable surrogate ID)
+/// is committed to SQLite before dispatch inside a cancel-safe task independent of the HTTP
+/// request lifetime, and is marked `completed` and cleared once handling finishes.
 #[derive(Clone)]
 pub struct WebhookDispatcher {
     bot: Arc<BotEngine>,
@@ -69,8 +70,11 @@ pub struct WebhookDispatcher {
     sender_queues: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedMessage>>>>,
     sender_intake_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     halted_senders: Arc<StdMutex<HashSet<String>>>,
+    last_recovered_sends: Arc<StdMutex<HashMap<String, Instant>>>,
     recovery_notify: Arc<Notify>,
     recovery_retry_base: Duration,
+    instance_nonce: Arc<str>,
+    surrogate_seq: Arc<AtomicU64>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     in_flight: Arc<AtomicUsize>,
     drained: Arc<Notify>,
@@ -84,6 +88,10 @@ impl WebhookDispatcher {
         max_concurrency: usize,
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let instance_nonce: Arc<str> = format!("{}-{nanos}", std::process::id()).into();
         Self {
             bot,
             storage,
@@ -92,8 +100,11 @@ impl WebhookDispatcher {
             sender_queues: Arc::new(StdMutex::new(HashMap::new())),
             sender_intake_locks: Arc::new(StdMutex::new(HashMap::new())),
             halted_senders: Arc::new(StdMutex::new(HashSet::new())),
+            last_recovered_sends: Arc::new(StdMutex::new(HashMap::new())),
             recovery_notify: Arc::new(Notify::new()),
             recovery_retry_base: DEFAULT_RECOVERY_RETRY_BASE,
+            instance_nonce,
+            surrogate_seq: Arc::new(AtomicU64::new(1)),
             shutdown_tx: Arc::new(shutdown_tx),
             in_flight: Arc::new(AtomicUsize::new(0)),
             drained: Arc::new(Notify::new()),
@@ -115,8 +126,52 @@ impl WebhookDispatcher {
     }
 
     /// Signal background recovery loops and recovery pacing sleeps to stop cleanly on shutdown.
+    /// Uses `send_replace` so late subscribers also observe shutdown even when 0 receivers exist.
     pub fn shutdown_recovery(&self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send_replace(true);
+    }
+
+    fn next_surrogate_message_id(&self) -> String {
+        let seq = self.surrogate_seq.fetch_add(1, Ordering::Relaxed);
+        format!("surrogate.{}.{seq}", self.instance_nonce)
+    }
+
+    fn last_recovered_send(&self, sender: &str) -> Option<Instant> {
+        self.last_recovered_sends
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(sender)
+            .copied()
+    }
+
+    fn record_recovered_send(&self, sender: &str, at: Instant, retention: Duration) {
+        let mut map = self
+            .last_recovered_sends
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() >= MAX_TRACKED_RECOVERY_TIMESTAMPS {
+            map.retain(|_, ts| ts.elapsed() < retention);
+            if map.len() >= MAX_TRACKED_RECOVERY_TIMESTAMPS
+                && !map.contains_key(sender)
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(sender.to_owned(), at);
+    }
+
+    fn prune_expired_recovered_send(&self, sender: &str, retention: Duration) {
+        let mut map = self
+            .last_recovered_sends
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.get(sender).is_some_and(|ts| ts.elapsed() >= retention) {
+            map.remove(sender);
+        }
     }
 
     fn get_sender_intake_lock(&self, sender: &str) -> Arc<AsyncMutex<()>> {
@@ -143,8 +198,9 @@ impl WebhookDispatcher {
         }
     }
 
-    /// Serialize SQLite inbox persistence and FIFO worker dispatch per sender so overlapping
-    /// deliveries for the same customer always execute in exact committed insertion order.
+    /// Serialize SQLite inbox persistence and FIFO worker dispatch per sender inside a spawned
+    /// cancel-safe task so HTTP request cancellation mid-commit can never orphan a pending row.
+    /// Messages without an external ID are assigned a durable surrogate ID before dispatch.
     pub async fn enqueue_and_dispatch(
         &self,
         message_id: Option<String>,
@@ -153,21 +209,49 @@ impl WebhookDispatcher {
         text: String,
         ttl_secs: i64,
     ) -> Result<bool, crate::storage::StorageError> {
+        let dispatcher = self.clone();
+        let owner_phone_id = owner_phone_id.to_owned();
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let handle = tokio::spawn(async move {
+            dispatcher
+                .enqueue_and_dispatch_cancel_safe(
+                    message_id,
+                    owner_phone_id,
+                    sender,
+                    text,
+                    ttl_secs,
+                )
+                .await
+        });
+        handle
+            .await
+            .map_err(|err| crate::storage::StorageError::Worker(err.to_string()))?
+    }
+
+    async fn enqueue_and_dispatch_cancel_safe(
+        &self,
+        message_id: Option<String>,
+        owner_phone_id: String,
+        sender: String,
+        text: String,
+        ttl_secs: i64,
+    ) -> Result<bool, crate::storage::StorageError> {
         let sender_lock = self.get_sender_intake_lock(&sender);
         let intake_guard = sender_lock.lock().await;
 
-        let enqueue_result = if let Some(ref msg_id) = message_id {
-            self.storage
-                .enqueue_webhook_message(msg_id, owner_phone_id, &sender, &text, ttl_secs)
-                .await
-        } else {
-            Ok(true)
-        };
+        let durable_id = message_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| self.next_surrogate_message_id());
+
+        let enqueue_result = self
+            .storage
+            .enqueue_webhook_message(&durable_id, &owner_phone_id, &sender, &text, ttl_secs)
+            .await;
 
         if matches!(enqueue_result, Ok(true)) {
             self.dispatch_with_context(
-                message_id,
-                owner_phone_id.to_owned(),
+                durable_id,
+                owner_phone_id,
                 sender.clone(),
                 text,
                 DispatchContext::Live,
@@ -179,25 +263,14 @@ impl WebhookDispatcher {
 
         // Clean up idle per-sender intake lock entry on both success and failure.
         self.cleanup_sender_intake_lock(&sender);
+        self.finish_in_flight(1);
 
         enqueue_result
     }
 
-    /// Dispatch a live message in strict FIFO order for its sender while allowing distinct
-    /// senders to process concurrently up to `max_concurrency`.
-    pub fn dispatch(&self, message_id: Option<String>, sender: String, text: String) {
-        self.dispatch_with_context(
-            message_id,
-            String::new(),
-            sender,
-            text,
-            DispatchContext::Live,
-        );
-    }
-
     fn dispatch_with_context(
         &self,
-        message_id: Option<String>,
+        message_id: String,
         owner_phone_id: String,
         sender: String,
         text: String,
@@ -249,7 +322,6 @@ impl WebhookDispatcher {
 
         let dispatcher = self.clone();
         tokio::spawn(async move {
-            let mut last_recovered_send: Option<Instant> = None;
             let recovery_gap = dispatcher.bot.recovery_send_interval();
             let mut shutdown_rx = dispatcher.shutdown_tx.subscribe();
 
@@ -274,18 +346,21 @@ impl WebhookDispatcher {
                 };
 
                 let Some(msg) = next_msg else {
+                    dispatcher.prune_expired_recovered_send(&sender, recovery_gap);
                     break;
                 };
 
-                // Pace recovered messages from the completion time of the previous send AND consume
-                // from the shared per-sender limiter BEFORE acquiring a worker permit so recovery
-                // and live traffic share one sender quota without starving other senders.
+                // Pace recovered messages from the completion time of the previous send (preserved
+                // per sender across worker replacement) AND consume from the shared per-sender
+                // limiter BEFORE acquiring a worker permit so recovery and live traffic share one
+                // sender quota without starving other senders.
                 if msg.context == DispatchContext::Recovered {
+                    let prev_send = dispatcher.last_recovered_send(&msg.sender);
                     let cancelled = tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => true,
                         _ = async {
-                            if let Some(prev) = last_recovered_send
+                            if let Some(prev) = prev_send
                                 && let Some(wait) = recovery_gap.checked_sub(prev.elapsed())
                             {
                                 tokio::time::sleep(wait).await;
@@ -323,10 +398,11 @@ impl WebhookDispatcher {
                         )
                         .await;
                     if msg.context == DispatchContext::Recovered {
-                        last_recovered_send = Some(Instant::now());
+                        dispatcher.record_recovered_send(&msg.sender, Instant::now(), recovery_gap);
                     }
-                    if let Some(ref msg_id) = msg.message_id
-                        && !dispatcher.mark_completed_with_retries(msg_id).await
+                    if !dispatcher
+                        .mark_completed_with_retries(&msg.message_id)
+                        .await
                     {
                         completion_failed = true;
                     }
@@ -337,7 +413,6 @@ impl WebhookDispatcher {
                     // ordered self-healing task that completes this row and replays deferred
                     // SQLite pending rows automatically once storage recovers.
                     let mut dropped = 1usize;
-                    let mut unpersisted_tail = Vec::new();
                     let newly_halted = {
                         let mut queues = dispatcher
                             .sender_queues
@@ -349,26 +424,23 @@ impl WebhookDispatcher {
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let inserted = halted.insert(sender.clone());
                         queues.remove(&sender);
-                        while let Ok(queued) = rx.try_recv() {
+                        while rx.try_recv().is_ok() {
                             dropped += 1;
-                            if queued.message_id.is_none() {
-                                unpersisted_tail.push(queued);
-                            }
                         }
                         inserted
                     };
                     dispatcher.finish_in_flight(dropped);
-                    if newly_halted && let Some(blocked_msg_id) = msg.message_id {
+                    if newly_halted {
                         let recovery_dispatcher = dispatcher.clone();
                         let owner_phone_id = msg.owner_phone_id;
                         let halted_sender = sender.clone();
+                        let blocked_msg_id = msg.message_id;
                         tokio::spawn(async move {
                             recovery_dispatcher
                                 .recover_halted_sender(
                                     owner_phone_id,
                                     halted_sender,
                                     blocked_msg_id,
-                                    unpersisted_tail,
                                 )
                                 .await;
                         });
@@ -386,7 +458,6 @@ impl WebhookDispatcher {
         owner_phone_id: String,
         sender: String,
         blocked_msg_id: String,
-        unpersisted_tail: Vec<QueuedMessage>,
     ) {
         let mut backoff = self.recovery_retry_base;
         let mut completion_persisted = false;
@@ -438,7 +509,7 @@ impl WebhookDispatcher {
                         self.cleanup_sender_intake_lock(&sender);
                         return;
                     }
-                    let replayed_count = pending.len() + unpersisted_tail.len();
+                    let replayed_count = pending.len();
                     {
                         let queues = self
                             .sender_queues
@@ -455,19 +526,10 @@ impl WebhookDispatcher {
 
                     for row in pending {
                         self.dispatch_with_context(
-                            Some(row.message_id),
+                            row.message_id,
                             owner_phone_id.clone(),
                             row.sender,
                             row.text,
-                            DispatchContext::Recovered,
-                        );
-                    }
-                    for item in unpersisted_tail {
-                        self.dispatch_with_context(
-                            None,
-                            item.owner_phone_id,
-                            item.sender,
-                            item.text,
                             DispatchContext::Recovered,
                         );
                     }
@@ -541,7 +603,7 @@ impl WebhookDispatcher {
         }
         for msg in pending {
             self.dispatch_with_context(
-                Some(msg.message_id),
+                msg.message_id,
                 phone_id.to_owned(),
                 msg.sender,
                 msg.text,
@@ -668,16 +730,25 @@ fn extract_client_ip(
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
     trust_proxy_headers: bool,
+    client_ip_header: Option<&str>,
 ) -> String {
-    if trust_proxy_headers
-        && let Some(forwarded) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.rsplit(',').next())
-            .map(str::trim)
-            .and_then(|s| s.parse::<IpAddr>().ok())
-    {
-        return forwarded.to_string();
+    if trust_proxy_headers {
+        let header_ip = match client_ip_header {
+            Some(name) if name != "x-forwarded-for" => headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .and_then(|s| s.parse::<IpAddr>().ok()),
+            _ => headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit(',').next())
+                .map(str::trim)
+                .and_then(|s| s.parse::<IpAddr>().ok()),
+        };
+        if let Some(ip) = header_ip {
+            return ip.to_string();
+        }
     }
 
     peer_addr
@@ -767,6 +838,7 @@ async fn verify_webhook_handler(
         &headers,
         extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0),
         state.config.trust_proxy_headers,
+        state.config.client_ip_header.as_deref(),
     );
     if state.webhook_auth_fail_limiter.is_blocked(&client_ip)
         || !state.webhook_ingress_limiter.check(&client_ip)
@@ -912,6 +984,7 @@ async fn receive_webhook_handler(
         &headers,
         extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0),
         state.config.trust_proxy_headers,
+        state.config.client_ip_header.as_deref(),
     );
 
     // Pre-authentication protection BEFORE buffering body bytes or running HMAC:
@@ -1184,6 +1257,7 @@ async fn simulate_handler(
         &headers,
         extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0),
         state.config.trust_proxy_headers,
+        state.config.client_ip_header.as_deref(),
     );
 
     if !state.simulator_limiter.check(&client_key) {
@@ -1327,6 +1401,77 @@ mod tests {
         assert!(
             transport.take_replies().is_empty(),
             "failed enqueue must not dispatch message"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_recovery_signal_persists_for_late_subscribers() {
+        let storage = StateStore::open(":memory:").expect("open sqlite");
+        let bot = Arc::new(BotEngine::new(
+            Arc::new(CatalogStore::bundled(300)),
+            storage.clone(),
+            Arc::new(AdminNotifier::new(None)),
+            KeyedLimiter::per_minute(50),
+            ReplyMode::TextCard,
+            None,
+        ));
+        let dispatcher = WebhookDispatcher::new(bot, storage, Arc::new(MemoryTransport::new()), 4);
+
+        // Call shutdown_recovery when 0 receivers exist -> send_replace(true) must persist the signal!
+        dispatcher.shutdown_recovery();
+        let late_rx = dispatcher.shutdown_tx.subscribe();
+        assert!(
+            *late_rx.borrow(),
+            "late subscriber created after shutdown_recovery must observe shutdown=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_enqueue_future_still_dispatches_and_cleans_up() {
+        let storage = StateStore::open(":memory:").expect("open sqlite");
+        let bot = Arc::new(BotEngine::new(
+            Arc::new(CatalogStore::bundled(300)),
+            storage.clone(),
+            Arc::new(AdminNotifier::new(None)),
+            KeyedLimiter::per_minute(50),
+            ReplyMode::TextCard,
+            None,
+        ));
+        let transport = Arc::new(MemoryTransport::new());
+        let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport.clone(), 4);
+
+        // Drop the caller future immediately after spawning to simulate HTTP client disconnect.
+        let caller = {
+            let d = dispatcher.clone();
+            tokio::spawn(async move {
+                let _ = d
+                    .enqueue_and_dispatch(
+                        Some("wamid.cancel.1".to_owned()),
+                        "phone_cancel",
+                        "919777000111".to_owned(),
+                        "hi".to_owned(),
+                        86_400,
+                    )
+                    .await;
+            })
+        };
+        tokio::task::yield_now().await;
+        caller.abort();
+        let _ = caller.await;
+
+        assert!(dispatcher.drain(Duration::from_secs(3)).await);
+        assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+        assert_eq!(
+            transport.take_replies().len(),
+            1,
+            "detached cancel-safe admission must still dispatch committed message"
+        );
+        assert!(
+            dispatcher
+                .sender_intake_locks
+                .lock()
+                .expect("intake lock map")
+                .is_empty()
         );
     }
 }

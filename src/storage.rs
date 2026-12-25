@@ -386,6 +386,27 @@ fn unix_now_secs() -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn state_store_connection_enforces_synchronous_full_and_wal() {
+        let tmp = tempfile::NamedTempFile::new().expect("temp db");
+        let path = tmp.path().to_string_lossy().to_string();
+        let store = StateStore::open(&path).expect("open disk sqlite");
+
+        let guard = store.conn.lock().expect("conn lock");
+        let journal_mode: String = guard
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("query journal_mode");
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+        let sync_mode: i64 = guard
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("query synchronous");
+        assert_eq!(
+            sync_mode, 2,
+            "StateStore connection itself must enforce PRAGMA synchronous = FULL (2)"
+        );
+    }
+
     #[tokio::test]
     async fn bounded_language_prune_survives_backward_clock_step() {
         let store = StateStore::open_ephemeral_bounded(2).expect("bounded store");

@@ -88,6 +88,7 @@ pub struct FailurePenaltyLimiter {
     entries: Arc<StdMutex<HashMap<String, (Instant, u32)>>>,
     max_failures: u32,
     window: Duration,
+    max_entries: usize,
 }
 
 impl FailurePenaltyLimiter {
@@ -96,10 +97,15 @@ impl FailurePenaltyLimiter {
     }
 
     pub fn with_window(max_failures: u32, window: Duration) -> Self {
+        Self::with_capacity(max_failures, window, MAX_TRACKED_PENALTY_KEYS)
+    }
+
+    pub fn with_capacity(max_failures: u32, window: Duration, max_entries: usize) -> Self {
         Self {
             entries: Arc::new(StdMutex::new(HashMap::new())),
             max_failures: max_failures.max(1),
             window: window.max(Duration::from_millis(1)),
+            max_entries: max_entries.max(1),
         }
     }
 
@@ -129,18 +135,56 @@ impl FailurePenaltyLimiter {
             return;
         }
 
-        if map.len() >= MAX_TRACKED_PENALTY_KEYS {
+        if map.len() >= self.max_entries {
             map.retain(|_, (start, _)| start.elapsed() < self.window);
-            if map.len() >= MAX_TRACKED_PENALTY_KEYS
-                && let Some(oldest_key) = map
+            if map.len() >= self.max_entries {
+                if let Some(oldest_unblocked) = map
                     .iter()
+                    .filter(|(_, (_, count))| *count < self.max_failures)
                     .min_by_key(|(_, (start, _))| *start)
                     .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
+                {
+                    map.remove(&oldest_unblocked);
+                } else {
+                    // All retained slots hold active blocks: preserve existing lockouts and keep
+                    // memory bounded without affecting legitimate traffic that only calls is_blocked.
+                    tracing::warn!(
+                        capacity = self.max_entries,
+                        "Webhook failed-auth penalty table saturated with active blocks; preserving active lockouts"
+                    );
+                    return;
+                }
             }
         }
 
         map.insert(key.to_owned(), (now, 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_penalty_limiter_preserves_active_blocks_under_eviction_pressure() {
+        let limiter = FailurePenaltyLimiter::with_capacity(2, Duration::from_secs(60), 2);
+
+        limiter.record_failure("attacker_blocked_1");
+        limiter.record_failure("attacker_blocked_1");
+        limiter.record_failure("attacker_partial");
+        assert!(limiter.is_blocked("attacker_blocked_1"));
+        assert!(!limiter.is_blocked("attacker_partial"));
+
+        // A third key evicts the unblocked entry while preserving attacker_blocked_1.
+        limiter.record_failure("attacker_blocked_2");
+        limiter.record_failure("attacker_blocked_2");
+        assert!(limiter.is_blocked("attacker_blocked_1"));
+        assert!(limiter.is_blocked("attacker_blocked_2"));
+
+        // All capacity slots are now actively blocked: another failing key must not evict them.
+        limiter.record_failure("attacker_overflow");
+        assert!(limiter.is_blocked("attacker_blocked_1"));
+        assert!(limiter.is_blocked("attacker_blocked_2"));
+        assert!(!limiter.is_blocked("meta_legitimate_ip"));
     }
 }

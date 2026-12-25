@@ -106,7 +106,8 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 | `SENDER_RATE_LIMIT_PER_MIN` | No | `20` | Per-sender WhatsApp message cap per minute |
 | `WEBHOOK_INGRESS_RATE_LIMIT_PER_MIN` | No | `600` | High-ceiling per-IP webhook ingress cap per minute |
 | `WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN` | No | `30` | Per-IP failed webhook auth attempts/min before pre-body `429` block |
-| `TRUST_PROXY_HEADERS` | No | `false` | Set `true` behind a single trusted reverse proxy (Render/Fly/Cloudflare) to read rightmost `X-Forwarded-For` |
+| `TRUST_PROXY_HEADERS` | No | `false` | Set `true` behind a trusted edge/reverse proxy to read `CLIENT_IP_HEADER` (or rightmost `X-Forwarded-For` when unset) |
+| `CLIENT_IP_HEADER` | No | - | Optional edge client IP header when `TRUST_PROXY_HEADERS=true` (e.g. `true-client-ip` on Render/Cloudflare, `fly-client-ip` on Fly.io; omit for rightmost `X-Forwarded-For` behind a single proxy) |
 | `SIMULATOR_ENABLED` | No | `true` | Set `false` to disable `/` and `/api/simulate` for webhook-only deployments |
 | `HOST` / `PORT` | No | `0.0.0.0` / `3000` | HTTP listen address |
 
@@ -136,7 +137,7 @@ For **live production WhatsApp traffic** on Render:
 2. Attach a **Render Persistent Disk** (for example mounted at `/var/data`) and set `DB_PATH=/var/data/autocatalog.db` so SQLite retains customer language preferences and `message.id` deduplication history across restarts.
 3. Set `SIMULATOR_ONLY=false` and configure `APP_SECRET`, `VERIFY_TOKEN`, `WA_TOKEN`, `PHONE_ID`, and `SHEET_CSV_URL` (plus optional `CATALOG_ID` and `ADMIN_PHONE`).
 4. Verify `GET /health` reports `"status": "ok"` and `"transport": "meta_cloud"` before pointing Meta Webhooks to `/webhook`.
-5. Before rolling back to an earlier release without SQLite inbox recovery, stop webhook traffic and wait for graceful shutdown to drain all `status = 'pending'` rows cleanly.
+5. Before rolling back to an earlier release without SQLite inbox recovery, stop webhook traffic, wait for graceful shutdown to finish, AND explicitly verify the inbox is empty (`GET /health` reports `inbox.pending_messages == 0` and `inbox.halted_senders == 0` before shutdown, and shutdown logs report `0 pending SQLite webhook messages remaining`, or `SELECT COUNT(*) FROM processed_messages WHERE status = 'pending'` returns `0`). Do not assume a non-timed-out shutdown means an empty inbox if recovery waits were cancelled on shutdown.
 
 ### GitHub Container Registry (GHCR)
 

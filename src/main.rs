@@ -106,11 +106,33 @@ async fn main() {
 
     // Stop recovery loops/sleeps cleanly, then drain in-flight webhook workers before exiting.
     dispatcher.shutdown_recovery();
-    if !dispatcher.drain(SHUTDOWN_DRAIN_TIMEOUT).await {
+    let drained = dispatcher.drain(SHUTDOWN_DRAIN_TIMEOUT).await;
+    if !drained {
         tracing::warn!(
             timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
             "Timed out waiting for webhook workers to drain; remaining pending messages will resume on restart"
         );
+    }
+
+    // Always report remaining SQLite pending count explicitly (even when worker drain returns true,
+    // because cancelled recovery waits remain durably pending and must hit 0 before legacy rollback).
+    match storage.count_pending_messages().await {
+        Ok(0) => {
+            tracing::info!("Shutdown complete with 0 pending SQLite webhook messages remaining");
+        }
+        Ok(remaining) => {
+            tracing::warn!(
+                pending_count = remaining,
+                drained = drained,
+                "Shutdown complete with pending SQLite webhook messages remaining; they will resume on restart (wait until pending_count reaches 0 before rolling back to a release without inbox recovery)"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to verify remaining pending SQLite webhook messages during shutdown"
+            );
+        }
     }
 
     if let Err(err) = serve_result {

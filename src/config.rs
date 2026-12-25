@@ -76,6 +76,7 @@ pub struct Config {
     pub webhook_ingress_rate_limit_per_min: u32,
     pub webhook_auth_fail_limit_per_min: u32,
     pub trust_proxy_headers: bool,
+    pub client_ip_header: Option<String>,
     pub max_webhook_concurrency: usize,
 }
 
@@ -176,6 +177,19 @@ impl Config {
                 .as_deref(),
             Some("true" | "1" | "yes")
         );
+        let client_ip_header = match get_trimmed("CLIENT_IP_HEADER") {
+            Some(raw) => {
+                let normalized = raw.to_ascii_lowercase();
+                axum::http::header::HeaderName::from_bytes(normalized.as_bytes()).map_err(|e| {
+                    ConfigError::InvalidValue {
+                        key: "CLIENT_IP_HEADER",
+                        reason: e.to_string(),
+                    }
+                })?;
+                Some(normalized)
+            }
+            None => None,
+        };
         let max_webhook_concurrency =
             parse_usize(&get_trimmed, "MAX_WEBHOOK_CONCURRENCY", 32)?.clamp(1, 256);
 
@@ -227,6 +241,7 @@ impl Config {
             webhook_ingress_rate_limit_per_min,
             webhook_auth_fail_limit_per_min,
             trust_proxy_headers,
+            client_ip_header,
             max_webhook_concurrency,
         })
     }

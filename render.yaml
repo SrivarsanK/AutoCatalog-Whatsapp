@@ -17,8 +17,13 @@ services:
         value: "AutoCatalog Demo Store"
       - key: DB_PATH
         value: "/tmp/autocatalog.db"
+      # Render routes public traffic through Cloudflare + Render's internal reverse proxy
+      # (two proxy hops), where Cloudflare overwrites True-Client-IP at the edge with the
+      # visitor's real IP while X-Forwarded-For ends in a proxy IP.
       - key: TRUST_PROXY_HEADERS
         value: "true"
+      - key: CLIENT_IP_HEADER
+        value: "true-client-ip"
       - key: LOG_FORMAT
         value: "json"
       # This free Blueprint is DEMO-ONLY (ephemeral /tmp storage resets on restart).
