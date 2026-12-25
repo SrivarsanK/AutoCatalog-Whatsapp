@@ -382,6 +382,8 @@ pub fn verify_grounded_response(
 
     // 2. Independently inspect reply prose for ANY SKU-like identifiers (even when
     //    `dropped_ungrounded_skus` is empty!) so the model cannot slip invented SKUs into prose.
+    //    Mask complete allowed catalog SKUs first (longest-first, respecting `.`-bearing SKUs
+    //    such as `SKU-101.blue`) before scanning for remaining unknown SKU-like tokens.
     let allowed_skus: HashSet<String> = if verified_products.is_empty() {
         catalog
             .iter()
@@ -394,9 +396,10 @@ pub fn verify_grounded_response(
             .map(|p| p.sku.trim().to_ascii_lowercase())
             .collect()
     };
+    let masked_for_sku_scan = mask_allowed_skus(&cleaned_reply, &allowed_skus);
     let has_ungrounded_sku_text = (!dropped_ungrounded_skus.is_empty()
         && text_mentions_any(&cleaned_reply, &dropped_ungrounded_skus))
-        || extract_sku_like_tokens(&cleaned_reply)
+        || extract_sku_like_tokens(&masked_for_sku_scan)
             .into_iter()
             .any(|tok| !allowed_skus.contains(&tok.to_ascii_lowercase()));
 
@@ -488,9 +491,9 @@ fn normalize_currency_code(raw: &str) -> String {
 }
 
 /// Extract numeric budget bounds explicitly stated in the customer's query
-/// (e.g. `under 500`, `<= 500`, `500 ke andar`, `400 kulla`, `budget 1000`).
+/// (e.g. `under 500`, `<= 500`, `500 ke andar`, `500 के अंदर`, `400 kulla`, `500 கீழ்`, `budget 1000`).
 fn extract_query_budget_numbers(query: &str) -> Vec<f64> {
-    let lower = query.to_ascii_lowercase();
+    let lower = query.to_lowercase();
     let has_budget_cue = [
         "under",
         "below",
@@ -508,6 +511,23 @@ fn extract_query_budget_numbers(query: &str) -> Vec<f64> {
         "kulla",
         "ullae",
         "kam",
+        // Native Hindi (Devanagari) budget cues
+        "के अंदर",
+        "के भीतर",
+        "से कम",
+        "तक",
+        "बजट",
+        "अधिकतम",
+        // Native Tamil script budget cues
+        "குள்",
+        "குள்ள",
+        "உள்ளே",
+        "கீழ்",
+        "கீழே",
+        "குறைவாக",
+        "வரை",
+        "பட்ஜெட்",
+        "அதிகபட்சம்",
     ]
     .iter()
     .any(|cue| lower.contains(cue));
@@ -539,12 +559,70 @@ fn extract_query_budget_numbers(query: &str) -> Vec<f64> {
     nums
 }
 
+fn is_sku_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// Replace complete whole-token matches of allowed catalog SKUs (sorted longest-first, preserving
+/// `.`-bearing SKUs like `SKU-101.blue` while refusing to partially mask invented variants like
+/// `SKU-101.fake`) with spaces before unknown-SKU scanning.
+fn mask_allowed_skus(text: &str, allowed_skus: &HashSet<String>) -> String {
+    if allowed_skus.is_empty() {
+        return text.to_owned();
+    }
+    let mut ordered: Vec<Vec<char>> = allowed_skus
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().collect())
+        .collect();
+    ordered.sort_by_key(|b| std::cmp::Reverse(b.len()));
+
+    let mut chars: Vec<char> = text.chars().collect();
+    for sku in ordered {
+        let slen = sku.len();
+        if slen == 0 || slen > chars.len() {
+            continue;
+        }
+        let mut i = 0;
+        while i + slen <= chars.len() {
+            let prev_ok = i == 0 || !is_sku_token_char(chars[i - 1]);
+            if prev_ok
+                && chars[i..i + slen]
+                    .iter()
+                    .zip(sku.iter())
+                    .all(|(c, s)| c.eq_ignore_ascii_case(s))
+            {
+                let end = i + slen;
+                let next_ok = if end == chars.len() {
+                    true
+                } else if chars[end].is_ascii_alphanumeric() || matches!(chars[end], '-' | '_') {
+                    false
+                } else if chars[end] == '.' {
+                    // Sentence period / trailing dot is a valid boundary; `.variant` is a longer SKU.
+                    end + 1 == chars.len() || !chars[end + 1].is_ascii_alphanumeric()
+                } else {
+                    true
+                };
+                if next_ok {
+                    for slot in &mut chars[i..end] {
+                        *slot = ' ';
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    chars.into_iter().collect()
+}
+
 /// Extract SKU-like identifiers from free-form model prose independently of `recommended_skus`
-/// (catches patterns like `SKU-FAKE-999`, `SKU999`, `ITEM-42`, `PROD-10`).
+/// (catches patterns like `SKU-FAKE-999`, `SKU-101.fake`, `SKU999`, `ITEM-42`, `PROD-10`).
 fn extract_sku_like_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for raw_tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
-        let tok = raw_tok.trim_matches(|c| c == '-' || c == '_');
+    for raw_tok in text.split(|c: char| !is_sku_token_char(c)) {
+        let tok = raw_tok.trim_matches(|c| matches!(c, '-' | '_' | '.'));
         if tok.len() < 4 {
             continue;
         }
@@ -604,11 +682,28 @@ fn has_unverified_price_claim(
             .to_ascii_lowercase();
 
         let is_price_attribution_cue = [
-            "for ", "at ", "only ", "just ", "costs ", "cost ", "priced ", "price ", "sirf ",
-            "mein", "each",
+            "for ",
+            "at ",
+            "only ",
+            "just ",
+            "costs ",
+            "cost ",
+            "priced ",
+            "price ",
+            "sirf ",
+            "mein",
+            "each",
+            "सिर्फ ",
+            "केवल ",
+            "कीमत ",
+            "விலை ",
+            "மட்டும் ",
         ]
         .iter()
-        .any(|cue| before.ends_with(cue) || before.contains(cue));
+        .any(|cue| before.ends_with(cue) || before.contains(cue))
+            || [" में", " की कीमत", "க்கு மட்டும்"]
+                .iter()
+                .any(|cue| after.contains(cue));
 
         let is_budget_phrase = !is_price_attribution_cue
             && ([
@@ -622,12 +717,37 @@ fn has_unverified_price_claim(
                 "less than",
                 "<=",
                 "<",
+                "बजट",
+                "अधिकतम",
+                "பட்ஜெட்",
+                "அதிகபட்சம்",
             ]
             .iter()
             .any(|cue| before.contains(cue))
-                || ["ke andar", "se kam", "kulla", "tak", "or less", "budget"]
-                    .iter()
-                    .any(|cue| after.contains(cue)));
+                || [
+                    "ke andar",
+                    "se kam",
+                    "kulla",
+                    "ullae",
+                    "tak",
+                    "or less",
+                    "budget",
+                    "के अंदर",
+                    "के भीतर",
+                    "से कम",
+                    "तक",
+                    "बजट",
+                    "குள்",
+                    "குள்ள",
+                    "உள்ளே",
+                    "கீழ்",
+                    "கீழே",
+                    "குறைவாக",
+                    "வரை",
+                    "பட்ஜெட்",
+                ]
+                .iter()
+                .any(|cue| after.contains(cue)));
 
         if is_budget_phrase
             && query_budget_numbers
@@ -1013,6 +1133,91 @@ mod tests {
             80,
         );
         assert!(swapped.price_check_rewritten);
+
+        // 6. Native-script Hindi and Tamil budget phrases are preserved, while fake Hindi product
+        //    prices are still caught!
+        let valid_hindi = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "₹500 के अंदर यह कॉटन कुर्ती (₹449) अच्छी है।".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("hi".to_owned()),
+            },
+            &catalog,
+            "500 के अंदर कुर्ती दिखाओ",
+            Lang::Hi,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            75,
+        );
+        assert!(!valid_hindi.price_check_rewritten);
+        assert!(valid_hindi.intro_message.contains("₹500 के अंदर"));
+
+        let valid_tamil = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "₹500 கீழ் இந்த பருத்தி குர்தி (₹449) உள்ளது.".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("ta".to_owned()),
+            },
+            &catalog,
+            "500 கீழ் குர்தி",
+            Lang::Ta,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            75,
+        );
+        assert!(!valid_tamil.price_check_rewritten);
+        assert!(valid_tamil.intro_message.contains("₹500 கீழ்"));
+
+        let fake_hindi_price = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "यह कुर्ती सिर्फ ₹500 में उपलब्ध है।".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("hi".to_owned()),
+            },
+            &catalog,
+            "500 के अंदर कुर्ती दिखाओ",
+            Lang::Hi,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            75,
+        );
+        assert!(fake_hindi_price.price_check_rewritten);
+
+        // 7. Complete dotted catalog SKUs (e.g. `SKU-101.blue`) are preserved, while invented
+        //    suffixes or partial identifiers are still caught!
+        let mut dotted_catalog = catalog.clone();
+        dotted_catalog[0].sku = "SKU-101.blue".to_owned();
+
+        let valid_dotted = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "Ask for SKU-101.blue.".to_owned(),
+                recommended_skus: vec!["SKU-101.blue".to_owned()],
+                detected_language: Some("en".to_owned()),
+            },
+            &dotted_catalog,
+            "blue cotton kurti",
+            Lang::En,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            70,
+        );
+        assert!(!valid_dotted.price_check_rewritten);
+        assert_eq!(valid_dotted.intro_message, "Ask for SKU-101.blue.");
+
+        let invented_suffix = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "Ask for SKU-101.fake.".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("en".to_owned()),
+            },
+            &catalog,
+            "cotton kurti",
+            Lang::En,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            70,
+        );
+        assert!(invented_suffix.price_check_rewritten);
     }
 
     #[test]

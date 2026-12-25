@@ -173,7 +173,53 @@ impl BotEngine {
         catalog_override: Option<&[Product]>,
         context: DispatchContext,
     ) -> BotOutcome {
+        self.handle_message_for_owner_with_ai(
+            owner_phone_id,
+            sender,
+            raw_text,
+            transport,
+            mode_override,
+            catalog_override,
+            context,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_message_for_owner_with_ai(
+        &self,
+        owner_phone_id: Option<&str>,
+        sender: &str,
+        raw_text: &str,
+        transport: &dyn WhatsAppTransport,
+        mode_override: Option<ReplyMode>,
+        catalog_override: Option<&[Product]>,
+        context: DispatchContext,
+        allow_ai: bool,
+    ) -> BotOutcome {
         let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode());
+
+        // Short-circuit stale prior-owner or paused live work before touching SQLite, catalog,
+        // AI quota, or admin alerts so the pending row stays cleanly untouched for its owner.
+        if matches!(context, DispatchContext::Live | DispatchContext::Recovered)
+            && let Some(owner) = owner_phone_id
+            && let Err(err) = transport.check_owner_active(owner)
+            && err.is_deferred_ownership()
+        {
+            return BotOutcome {
+                language: Lang::En,
+                reply_mode,
+                rate_limited: false,
+                matched_count: 0,
+                catalog_count: 0,
+                error: Some(err.to_string()),
+                disposition: DeliveryDisposition::DeferredForOwner,
+                ai_used: false,
+                ai_model: None,
+                ai_fallback_reason: None,
+            };
+        }
 
         // Recovered messages already awaited per-sender quota before acquiring a shared permit,
         // so only Live/Simulated paths check quota here (avoiding double consumption).
@@ -215,7 +261,7 @@ impl BotEngine {
             if let Err(err) = self.storage.set_user_language(sender, new_lang).await {
                 let msg = err.to_string();
                 tracing::error!(error = %msg, "Failed to persist user language preference");
-                self.notify_admin_if_live(context, "StorageError", &msg, transport)
+                self.notify_admin_if_live(owner_phone_id, context, "StorageError", &msg, transport)
                     .await;
                 let disposition = self
                     .send_localized_error(owner_phone_id, sender, current_lang, transport)
@@ -288,6 +334,7 @@ impl BotEngine {
                 Ok(outcome) => {
                     if let Some(fetch_err) = outcome.fetch_error {
                         self.notify_admin_if_live(
+                            owner_phone_id,
                             context,
                             "SheetsFetchError",
                             &fetch_err,
@@ -299,10 +346,22 @@ impl BotEngine {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    self.notify_admin_if_live(context, "SheetsFetchError", &msg, transport)
-                        .await;
-                    self.notify_admin_if_live(context, "HandlerError", &msg, transport)
-                        .await;
+                    self.notify_admin_if_live(
+                        owner_phone_id,
+                        context,
+                        "SheetsFetchError",
+                        &msg,
+                        transport,
+                    )
+                    .await;
+                    self.notify_admin_if_live(
+                        owner_phone_id,
+                        context,
+                        "HandlerError",
+                        &msg,
+                        transport,
+                    )
+                    .await;
                     let disposition = self
                         .send_localized_error(owner_phone_id, sender, lang, transport)
                         .await;
@@ -340,99 +399,107 @@ impl BotEngine {
                 && let Some(ref api_key) = ai_cfg.api_key
                 && !api_key.is_empty()
             {
-                let shop_name = settings.whatsapp_snapshot().shop_name;
-                match ai
-                    .recommend(
-                        api_key,
-                        &ai_cfg.model,
-                        &ai_cfg.persona,
-                        &shop_name,
-                        &trimmed_query,
-                        lang,
-                        &products,
-                        ai_cfg.max_recommendations,
-                    )
-                    .await
-                {
-                    Ok(grounded) => {
-                        if !grounded.products.is_empty() {
-                            let replies = build_ai_grounded_replies(
-                                sender,
-                                &grounded.intro_message,
-                                &grounded.products,
-                                lang,
-                                &reply_mode,
-                            );
-                            let (error, disposition) = self
-                                .send_batch_or_fallback(
-                                    owner_phone_id,
+                if !allow_ai {
+                    ai_fallback_reason = Some(
+                        "Unlock Studio with ADMIN_DASHBOARD_TOKEN to invoke live Gemini AI in the simulator"
+                            .to_owned(),
+                    );
+                } else {
+                    let shop_name = settings.whatsapp_snapshot().shop_name;
+                    match ai
+                        .recommend(
+                            api_key,
+                            &ai_cfg.model,
+                            &ai_cfg.persona,
+                            &shop_name,
+                            &trimmed_query,
+                            lang,
+                            &products,
+                            ai_cfg.max_recommendations,
+                        )
+                        .await
+                    {
+                        Ok(grounded) => {
+                            if !grounded.products.is_empty() {
+                                let replies = build_ai_grounded_replies(
                                     sender,
-                                    lang,
-                                    &replies,
-                                    transport,
-                                    context,
-                                )
-                                .await;
-                            return BotOutcome {
-                                language: lang,
-                                reply_mode,
-                                rate_limited: false,
-                                matched_count: grounded.products.len(),
-                                catalog_count,
-                                error,
-                                disposition,
-                                ai_used: true,
-                                ai_model: Some(grounded.model),
-                                ai_fallback_reason: None,
-                            };
-                        }
-
-                        // If AI returned 0 verified SKUs, check deterministic search as safety net
-                        // before sending AI's zero-match guidance reply.
-                        let det_results = search_products(&products, &normalized);
-                        if det_results.is_empty() {
-                            let reply = OutboundReply::Text {
-                                to: sender.to_owned(),
-                                body: truncate_chars(
                                     &grounded.intro_message,
-                                    MAX_META_TEXT_BODY_CHARS,
-                                ),
-                            };
-                            let (error, disposition) = self
-                                .send_or_fallback(
-                                    owner_phone_id,
-                                    sender,
+                                    &grounded.products,
                                     lang,
-                                    &reply,
-                                    transport,
-                                    context,
-                                )
-                                .await;
-                            return BotOutcome {
-                                language: lang,
-                                reply_mode,
-                                rate_limited: false,
-                                matched_count: 0,
-                                catalog_count,
-                                error,
-                                disposition,
-                                ai_used: true,
-                                ai_model: Some(grounded.model),
-                                ai_fallback_reason: None,
-                            };
-                        }
+                                    &reply_mode,
+                                );
+                                let (error, disposition) = self
+                                    .send_batch_or_fallback(
+                                        owner_phone_id,
+                                        sender,
+                                        lang,
+                                        &replies,
+                                        transport,
+                                        context,
+                                    )
+                                    .await;
+                                return BotOutcome {
+                                    language: lang,
+                                    reply_mode,
+                                    rate_limited: false,
+                                    matched_count: grounded.products.len(),
+                                    catalog_count,
+                                    error,
+                                    disposition,
+                                    ai_used: true,
+                                    ai_model: Some(grounded.model),
+                                    ai_fallback_reason: None,
+                                };
+                            }
 
-                        ai_fallback_reason = Some(
-                            "AI returned 0 verified SKUs; served deterministic match".to_owned(),
-                        );
-                    }
-                    Err(err) => {
-                        let reason = err.to_string();
-                        tracing::warn!(
-                            error = %reason,
-                            "Gemini AI recommendation failed; falling back to deterministic search"
-                        );
-                        ai_fallback_reason = Some(reason);
+                            // If AI returned 0 verified SKUs, check deterministic search as safety net
+                            // before sending AI's zero-match guidance reply.
+                            let det_results = search_products(&products, &normalized);
+                            if det_results.is_empty() {
+                                let reply = OutboundReply::Text {
+                                    to: sender.to_owned(),
+                                    body: truncate_chars(
+                                        &grounded.intro_message,
+                                        MAX_META_TEXT_BODY_CHARS,
+                                    ),
+                                };
+                                let (error, disposition) = self
+                                    .send_or_fallback(
+                                        owner_phone_id,
+                                        sender,
+                                        lang,
+                                        &reply,
+                                        transport,
+                                        context,
+                                    )
+                                    .await;
+                                return BotOutcome {
+                                    language: lang,
+                                    reply_mode,
+                                    rate_limited: false,
+                                    matched_count: 0,
+                                    catalog_count,
+                                    error,
+                                    disposition,
+                                    ai_used: true,
+                                    ai_model: Some(grounded.model),
+                                    ai_fallback_reason: None,
+                                };
+                            }
+
+                            ai_fallback_reason = Some(
+                                "AI returned 0 verified SKUs; served deterministic match"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            let reason = err.to_string();
+                            tracing::warn!(
+                                error = %reason,
+                                "Gemini AI recommendation failed; falling back to deterministic search"
+                            );
+                            ai_fallback_reason = Some(reason);
+                        }
                     }
                 }
             }
@@ -462,13 +529,16 @@ impl BotEngine {
 
     async fn notify_admin_if_live(
         &self,
+        owner_phone_id: Option<&str>,
         context: DispatchContext,
         error_type: &str,
         detail: &str,
         transport: &dyn WhatsAppTransport,
     ) {
         if matches!(context, DispatchContext::Live | DispatchContext::Recovered) {
-            self.admin.notify(error_type, detail, transport).await;
+            self.admin
+                .notify_for_owner(owner_phone_id, error_type, detail, transport)
+                .await;
         }
     }
 
@@ -495,7 +565,7 @@ impl BotEngine {
             let primary_retryable = primary_err.is_retryable();
             let msg = primary_err.to_string();
             tracing::error!(error = %msg, "Failed to send WhatsApp reply");
-            self.notify_admin_if_live(context, "HandlerError", &msg, transport)
+            self.notify_admin_if_live(owner_phone_id, context, "HandlerError", &msg, transport)
                 .await;
             let fallback_disp = self
                 .send_localized_error(owner_phone_id, sender, lang, transport)

@@ -208,6 +208,14 @@ impl TransportError {
 pub trait WhatsAppTransport: Send + Sync {
     fn send<'a>(&'a self, reply: &'a OutboundReply) -> BoxFuture<'a, Result<(), TransportError>>;
 
+    /// Verify synchronously whether live delivery is currently active for `owner_phone_id`.
+    /// Returns `Err(TransportError::LiveDeliveryPaused | OwnerMismatch)` when the message should
+    /// stay durably pending in SQLite rather than executing work or sending alerts under a
+    /// different owner.
+    fn check_owner_active(&self, _owner_phone_id: &str) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Deliver an outbound reply bound to the accepted webhook's owning `phone_id`.
     fn send_for_owner<'a>(
         &'a self,
@@ -417,6 +425,24 @@ impl WhatsAppTransport for DynamicWhatsAppTransport {
             let live = self.resolve_live_transport(None).await?;
             live.send(reply).await
         })
+    }
+
+    fn check_owner_active(&self, owner_phone_id: &str) -> Result<(), TransportError> {
+        if self.settings.effective_transport_kind() != TransportKind::MetaCloud {
+            return Err(TransportError::LiveDeliveryPaused);
+        }
+        let snap = self.settings.whatsapp_snapshot();
+        let active_phone_id = snap.phone_id.ok_or(TransportError::LiveDeliveryPaused)?;
+        if !owner_phone_id.is_empty() && owner_phone_id != active_phone_id {
+            return Err(TransportError::OwnerMismatch {
+                expected: owner_phone_id.to_owned(),
+                active: active_phone_id,
+            });
+        }
+        if snap.wa_token.is_none() {
+            return Err(TransportError::LiveDeliveryPaused);
+        }
+        Ok(())
     }
 
     fn send_for_owner<'a>(
@@ -788,6 +814,32 @@ impl AdminNotifier {
         error_detail: &str,
         transport: &dyn WhatsAppTransport,
     ) {
+        self.notify_for_owner(None, error_type, error_detail, transport)
+            .await;
+    }
+
+    /// Send a rate-limited admin alert strictly bound to `owner_phone_id` when provided, so
+    /// stale prior-owner errors after a live number switch never alert a successor owner's
+    /// administrator or consume the successor owner's alert cooldown.
+    pub async fn notify_for_owner(
+        &self,
+        owner_phone_id: Option<&str>,
+        error_type: &str,
+        error_detail: &str,
+        transport: &dyn WhatsAppTransport,
+    ) {
+        if let Some(owner) = owner_phone_id
+            && let Err(err) = transport.check_owner_active(owner)
+            && err.is_deferred_ownership()
+        {
+            tracing::debug!(
+                error_type,
+                owner_phone_id = owner,
+                "Skipping admin alert because originating WhatsApp owner is no longer active"
+            );
+            return;
+        }
+
         let Some(admin_phone) = self.effective_admin_phone() else {
             tracing::warn!(
                 error_type,
@@ -816,8 +868,20 @@ impl AdminNotifier {
             body: format!("🚨 System Error [{error_type}]: {safe_detail}"),
         };
 
-        if let Err(err) = transport.send(&reply).await {
-            tracing::error!(error_type, error = %err, "Failed to send admin notification");
+        let send_res = match owner_phone_id {
+            Some(owner) => transport.send_for_owner(owner, &reply).await,
+            None => transport.send(&reply).await,
+        };
+        if let Err(err) = send_res {
+            if err.is_deferred_ownership() {
+                tracing::debug!(
+                    error_type,
+                    error = %err,
+                    "Suppressed admin alert after owner/mode transition"
+                );
+            } else {
+                tracing::error!(error_type, error = %err, "Failed to send admin notification");
+            }
         }
     }
 }

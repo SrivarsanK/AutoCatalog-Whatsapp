@@ -55,6 +55,7 @@ struct MockMetaState {
 #[derive(Clone, Default)]
 struct MockGeminiState {
     mode: Arc<AtomicUsize>,
+    call_count: Arc<AtomicUsize>,
     key_header: Arc<tokio::sync::Mutex<String>>,
     query_string: Arc<tokio::sync::Mutex<String>>,
 }
@@ -937,6 +938,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
 async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
     let mock_state = MockGeminiState::default();
     let mode_flag = Arc::clone(&mock_state.mode);
+    let gemini_call_count = Arc::clone(&mock_state.call_count);
     let seen_key_header = Arc::clone(&mock_state.key_header);
     let seen_query_string = Arc::clone(&mock_state.query_string);
 
@@ -948,6 +950,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
                  uri: axum::http::Uri,
                  headers: axum::http::HeaderMap,
                  axum::Json(body): axum::Json<Value>| async move {
+                    st.call_count.fetch_add(1, Ordering::SeqCst);
                     *st.query_string.lock().await = uri.query().unwrap_or("").to_owned();
                     if let Some(k) = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()) {
                         *st.key_header.lock().await = k.to_owned();
@@ -1078,13 +1081,43 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
     assert_eq!(put_ai_json["api_key_source"], "database");
     assert_eq!(put_ai_json["api_key_masked"], "••••••9999");
 
-    // 3. Natural Hinglish query -> Gemini 2.5 Flash grounded reply + real catalog cards!
+    // 2b. Unauthenticated public POST /api/simulate MUST NOT invoke paid Gemini requests!
+    let public_sim = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/simulate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "session_id": "public-visitor",
+                        "message": "kurti under 500"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(public_sim.status(), StatusCode::OK);
+    let pub_json = body_json(public_sim).await;
+    assert_eq!(pub_json["ai_used"], false);
+    assert_eq!(
+        gemini_call_count.load(Ordering::SeqCst),
+        0,
+        "unauthenticated public simulator requests must never invoke merchant Gemini quota"
+    );
+    assert_eq!(pub_json["matched_count"], 1);
+
+    // 3. Admin-authorized Hinglish simulator query -> Gemini 2.5 Flash grounded reply + real catalog cards!
     let sim_ai = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/simulate")
+                .header("x-admin-token", "ai-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1156,6 +1189,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
             Request::builder()
                 .method("POST")
                 .uri("/api/simulate")
+                .header("x-admin-token", "ai-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1188,6 +1222,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
             Request::builder()
                 .method("POST")
                 .uri("/api/simulate")
+                .header("x-admin-token", "ai-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1226,6 +1261,413 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
     let cleared_json = body_json(clear_ai).await;
     assert_eq!(cleared_json["api_key_source"], "env");
     assert_eq!(cleared_json["api_key_masked"], "••••••1111");
+}
+
+#[tokio::test]
+async fn env_sheet_sync_persists_metadata_across_restart_while_csv_replace_does_not() {
+    let mock_sheet = Router::new().route(
+        "/env-sheet.csv",
+        get(|| async {
+            "\
+sku,name,category,price,currency
+ENV-1,Darjeeling First Flush Tea,Groceries,480,INR
+ENV-2,Handloom Cotton Towel,Home,220,INR
+"
+        }),
+    );
+    let sheet_base = spawn_mock_server(mock_sheet).await;
+    let env_url = format!("{sheet_base}/env-sheet.csv");
+
+    let tmp_db = tempfile::NamedTempFile::new().expect("temp sqlite");
+    let db_path = tmp_db.path().to_string_lossy().to_string();
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", &db_path),
+        ("ADMIN_DASHBOARD_TOKEN", "sheet-meta-tok"),
+        ("ALLOW_INSECURE_SHEET_URL", "true"),
+        ("SHEET_CSV_URL", &env_url),
+    ]);
+    let app = build_router(build_app_state(cfg.clone()).expect("state"));
+
+    // Sync using env SHEET_CSV_URL (sheet_csv_url omitted -> persist_url is None).
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/sync-sheet")
+                .header("x-admin-token", "sheet-meta-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+
+    // Reload from SQLite -> last_sheet_sync_at and last_sheet_sync_count MUST survive restart!
+    let restarted = build_app_state(cfg).expect("restarted state");
+    let cat_snap = restarted.studio.settings.catalog_snapshot();
+    assert!(
+        cat_snap.last_sheet_sync_at.is_some(),
+        "env SHEET_CSV_URL sync timestamp must survive SQLite restart"
+    );
+    assert_eq!(cat_snap.last_sheet_sync_count, Some(2));
+
+    // Ordinary CSV replace on a fresh DB must NOT record Sheet sync metadata.
+    let tmp_db2 = tempfile::NamedTempFile::new().expect("temp sqlite 2");
+    let db_path2 = tmp_db2.path().to_string_lossy().to_string();
+    let cfg2 = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", &db_path2),
+        ("ADMIN_DASHBOARD_TOKEN", "sheet-meta-tok"),
+    ]);
+    let app2 = build_router(build_app_state(cfg2.clone()).expect("state2"));
+    let imp = app2
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "sheet-meta-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "replace",
+                        "csv": "sku,name,price\nCSV-1,Filter Coffee,260\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+    let restarted2 = build_app_state(cfg2).expect("restarted state2");
+    assert!(
+        restarted2
+            .studio
+            .settings
+            .catalog_snapshot()
+            .last_sheet_sync_at
+            .is_none(),
+        "ordinary CSV replace must not fabricate a Google Sheet sync timestamp"
+    );
+}
+
+#[tokio::test]
+async fn owner_switch_preserves_new_owner_queue_and_suppresses_stale_admin_alerts() {
+    use autocatalog_whatsapp::bot::BotEngine;
+    use autocatalog_whatsapp::catalog::CatalogStore;
+    use autocatalog_whatsapp::http::WebhookDispatcher;
+    use autocatalog_whatsapp::rate_limit::KeyedLimiter;
+    use autocatalog_whatsapp::settings::{RuntimeSettings, WhatsAppSettingsPatch};
+    use autocatalog_whatsapp::storage::StateStore;
+    use autocatalog_whatsapp::whatsapp::{
+        AdminNotifier, DynamicWhatsAppTransport, ReplyMode, TransportKind,
+    };
+
+    let sent_a = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let sent_b = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let gate_a_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_a_release = Arc::new(tokio::sync::Notify::new());
+
+    let sa = Arc::clone(&sent_a);
+    let sb = Arc::clone(&sent_b);
+    let entered = Arc::clone(&gate_a_entered);
+    let release = Arc::clone(&gate_a_release);
+
+    let mock_meta = Router::new()
+        .route(
+            "/v22.0/phone_A/messages",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let sa = Arc::clone(&sa);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    sa.lock().await.push(body);
+                    (
+                        StatusCode::OK,
+                        JsonResponse(json!({ "messages": [{ "id": "wamid.a" }] })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v22.0/phone_B/messages",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let sb = Arc::clone(&sb);
+                async move {
+                    sb.lock().await.push(body);
+                    (
+                        StatusCode::OK,
+                        JsonResponse(json!({ "messages": [{ "id": "wamid.b" }] })),
+                    )
+                }
+            }),
+        );
+    let meta_base = spawn_mock_server(mock_meta).await;
+
+    let cfg = config_with(&[
+        ("APP_SECRET", "sec"),
+        ("VERIFY_TOKEN", "ver"),
+        ("WA_TOKEN", "mock_token_a"),
+        ("PHONE_ID", "phone_A"),
+        ("ADMIN_PHONE", "919999000011"),
+        ("META_API_BASE", &meta_base),
+        ("ALLOW_INSECURE_META_API_BASE", "true"),
+        ("DB_PATH", ":memory:"),
+    ]);
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let settings = Arc::new(
+        RuntimeSettings::load(&cfg, &storage, TransportKind::MetaCloud).expect("settings"),
+    );
+    let admin = Arc::new(
+        AdminNotifier::with_cooldown(Some("919999000011".to_owned()), Duration::from_secs(60))
+            .with_runtime_settings(Arc::clone(&settings)),
+    );
+    let transport: Arc<dyn WhatsAppTransport> = Arc::new(DynamicWhatsAppTransport::new(
+        autocatalog_whatsapp::build_http_client().expect("http"),
+        meta_base,
+        Arc::clone(&settings),
+    ));
+    let bot = Arc::new(
+        BotEngine::new(
+            Arc::new(CatalogStore::bundled(300)),
+            storage.clone(),
+            Arc::clone(&admin),
+            KeyedLimiter::per_minute(100),
+            ReplyMode::TextCard,
+            None,
+        )
+        .with_runtime_settings(Arc::clone(&settings)),
+    );
+    let dispatcher = WebhookDispatcher::new(bot, storage.clone(), Arc::clone(&transport), 4);
+
+    // 1. Enqueue 2 messages for phone_A from the same shopper; first holds the worker in flight.
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.a1".to_owned()),
+                "phone_A",
+                "919876543210".to_owned(),
+                "SKU-101".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    gate_a_entered.notified().await;
+
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.a2".to_owned()),
+                "phone_A",
+                "919876543210".to_owned(),
+                "SKU-102".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+
+    // 2. Switch active owner from phone_A -> phone_B while wamid.a1 still runs!
+    settings
+        .update_whatsapp(
+            &storage,
+            WhatsAppSettingsPatch {
+                phone_id: Some("phone_B".to_owned()),
+                wa_token: Some("mock_token_b".to_owned()),
+                admin_phone: Some("919999000022".to_owned()),
+                live_mode: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("switch to phone_B");
+
+    // 3. Same shopper contacts phone_B while phone_A's worker still owns the sender queue!
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.b1".to_owned()),
+                "phone_B",
+                "919876543210".to_owned(),
+                "SKU-105".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+
+    // 4. Stale owner-A admin alert must be suppressed (never sent via phone_B to B's admin!).
+    admin
+        .notify_for_owner(
+            Some("phone_A"),
+            "StorageError",
+            "stale owner A error",
+            transport.as_ref(),
+        )
+        .await;
+
+    // 5. Release wamid.a1 -> worker processes wamid.a2 (deferred for phone_A!) AND MUST preserve
+    //    and deliver wamid.b1 under active phone_B!
+    gate_a_release.notify_one();
+    assert!(dispatcher.drain(Duration::from_secs(5)).await);
+
+    // wamid.a2 stayed durably pending for phone_A, while wamid.b1 completed via phone_B!
+    assert_eq!(
+        storage
+            .count_owned_pending_messages("phone_A")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        storage
+            .count_owned_pending_messages("phone_B")
+            .await
+            .unwrap(),
+        0
+    );
+    let b_messages = sent_b.lock().await;
+    assert_eq!(
+        b_messages.len(),
+        1,
+        "phone_B must deliver shopper message wamid.b1 and NEVER transmit stale phone_A admin alert"
+    );
+    assert_eq!(b_messages[0]["to"], "919876543210");
+}
+
+#[tokio::test]
+async fn reactivation_recovery_never_duplicates_active_send_and_fences_overlapping_generations() {
+    use autocatalog_whatsapp::bot::BotEngine;
+    use autocatalog_whatsapp::catalog::CatalogStore;
+    use autocatalog_whatsapp::http::WebhookDispatcher;
+    use autocatalog_whatsapp::rate_limit::KeyedLimiter;
+    use autocatalog_whatsapp::settings::RuntimeSettings;
+    use autocatalog_whatsapp::storage::StateStore;
+    use autocatalog_whatsapp::whatsapp::{
+        AdminNotifier, DynamicWhatsAppTransport, ReplyMode, TransportKind,
+    };
+
+    let send_count = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let sc = Arc::clone(&send_count);
+    let en = Arc::clone(&entered);
+    let rel = Arc::clone(&release);
+
+    let mock_meta = Router::new().route(
+        "/v22.0/phone_A/messages",
+        post(move || {
+            let sc = Arc::clone(&sc);
+            let en = Arc::clone(&en);
+            let rel = Arc::clone(&rel);
+            async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                en.notify_one();
+                rel.notified().await;
+                (
+                    StatusCode::OK,
+                    JsonResponse(json!({ "messages": [{ "id": "wamid.once" }] })),
+                )
+            }
+        }),
+    );
+    let meta_base = spawn_mock_server(mock_meta).await;
+
+    let cfg = config_with(&[
+        ("APP_SECRET", "sec"),
+        ("VERIFY_TOKEN", "ver"),
+        ("WA_TOKEN", "mock_token_a"),
+        ("PHONE_ID", "phone_A"),
+        ("META_API_BASE", &meta_base),
+        ("ALLOW_INSECURE_META_API_BASE", "true"),
+        ("DB_PATH", ":memory:"),
+    ]);
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let settings = Arc::new(
+        RuntimeSettings::load(&cfg, &storage, TransportKind::MetaCloud).expect("settings"),
+    );
+    let transport: Arc<dyn WhatsAppTransport> = Arc::new(DynamicWhatsAppTransport::new(
+        autocatalog_whatsapp::build_http_client().expect("http"),
+        meta_base,
+        Arc::clone(&settings),
+    ));
+    let bot = Arc::new(
+        BotEngine::new(
+            Arc::new(CatalogStore::bundled(300)),
+            storage.clone(),
+            Arc::new(AdminNotifier::new(None)),
+            KeyedLimiter::per_minute(100),
+            ReplyMode::TextCard,
+            None,
+        )
+        .with_runtime_settings(Arc::clone(&settings)),
+    );
+    let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport, 4);
+
+    // 1. Start a live send for phone_A and pause it mid-flight inside Meta HTTP request.
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.inflight.1".to_owned()),
+                "phone_A",
+                "919876543210".to_owned(),
+                "SKU-101".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    entered.notified().await;
+
+    // 2. Simulate reactivation recovery starting while wamid.inflight.1 is still pending & active!
+    let gen1 = dispatcher.raise_recovery_fence();
+    dispatcher.spawn_fenced_recovery("phone_A", 1, gen1);
+
+    // Give recovery time to scan SQLite and observe wamid.inflight.1 in active_message_ids.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        dispatcher.is_startup_replaying(),
+        "intake fence must stay up while active message is still in flight"
+    );
+
+    // 3. Test overlapping generation supersede: raising gen2 prevents gen1 from clearing gen2's fence!
+    let gen2 = dispatcher.raise_recovery_fence();
+    assert!(gen2 > gen1);
+    dispatcher.spawn_fenced_recovery("phone_A", 1, gen2);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        dispatcher.is_startup_replaying(),
+        "superseded gen1 exiting must never clear gen2's active intake fence"
+    );
+
+    // 4. Release the single in-flight Meta send -> completes SQLite row -> gen2 sees completed
+    //    and releases fence cleanly with EXACTLY ONE outbound send (ZERO duplicates)!
+    release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if !dispatcher.is_startup_replaying()
+            && storage.count_pending_messages().await.unwrap() == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert!(!dispatcher.is_startup_replaying());
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+    assert_eq!(
+        send_count.load(Ordering::SeqCst),
+        1,
+        "reactivation recovery must NEVER duplicate a message still owned by an active worker"
+    );
 }
 
 #[derive(Clone)]

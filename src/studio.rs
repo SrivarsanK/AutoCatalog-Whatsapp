@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -193,6 +192,45 @@ fn check_csrf_fetch_metadata(headers: &HeaderMap) -> Result<(), Response> {
     Ok(())
 }
 
+/// Lightweight admin check for auxiliary endpoints such as `/api/simulate` so unauthenticated
+/// public visitors can never invoke paid external Gemini requests using the merchant's key.
+/// Returns `true` ONLY when `ADMIN_DASHBOARD_TOKEN` is configured, same-origin CSRF checks pass,
+/// and the caller supplied the matching constant-time token. Missing tokens simply return `false`
+/// without penalizing normal public simulator visitors; invalid supplied tokens record a penalty.
+pub(crate) fn is_studio_admin_authorized(
+    state: &AppState,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> bool {
+    let Some(ref expected_token) = state.config.admin_dashboard_token else {
+        return false;
+    };
+    let Some(provided) = extract_admin_token(headers) else {
+        return false;
+    };
+    if check_csrf_fetch_metadata(headers).is_err() {
+        return false;
+    }
+    let client_ip = extract_client_ip(
+        headers,
+        extensions
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|c| c.0),
+        state.config.trust_proxy_headers,
+        state.config.client_ip_header.as_deref(),
+    );
+    if state.studio.auth_fail_limiter.is_blocked(&client_ip) {
+        return false;
+    }
+    if verify_token_constant_time(provided, expected_token.expose()) {
+        state.studio.auth_fail_limiter.record_verified(&client_ip);
+        true
+    } else {
+        state.studio.auth_fail_limiter.record_failure(&client_ip);
+        false
+    }
+}
+
 /// Enforce the administrative boundary for Studio endpoints:
 /// - Whenever `ADMIN_DASHBOARD_TOKEN` is set, ALL Studio endpoints (read + write) require a valid
 ///   constant-time verified token.
@@ -356,76 +394,89 @@ async fn update_whatsapp_settings_handler(
         return resp;
     }
 
-    let pending_to_recover = Arc::new(AtomicUsize::new(0));
-    let fenced_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let dispatcher = state.dispatcher.clone();
-    let pending_c = Arc::clone(&pending_to_recover);
-    let fenced_c = Arc::clone(&fenced_flag);
+    let dispatcher_prep = state.dispatcher.clone();
+    let dispatcher_commit = state.dispatcher.clone();
 
     let result = state
         .studio
         .settings
-        .update_whatsapp_coordinated(&state.storage, patch, move |transition| {
-            let dispatcher = dispatcher.clone();
-            let pending_c = Arc::clone(&pending_c);
-            let fenced_c = Arc::clone(&fenced_c);
-            let activating_live_owner = transition.next_live
-                && (!transition.prev_live || transition.prev_phone_id != transition.next_phone_id);
-            let next_phone_id = transition.next_phone_id.clone();
-            async move {
-                if activating_live_owner && let Some(ref owner_pid) = next_phone_id {
-                    let pending = dispatcher.prepare_live_recovery_fence(owner_pid).await?;
-                    pending_c.store(pending, Ordering::SeqCst);
-                    if pending > 0 {
-                        fenced_c.store(true, Ordering::SeqCst);
+        .update_whatsapp_coordinated(
+            &state.storage,
+            patch,
+            move |transition| {
+                let dispatcher = dispatcher_prep.clone();
+                let activating_live_owner = transition.next_live
+                    && (!transition.prev_live
+                        || transition.prev_phone_id != transition.next_phone_id);
+                let next_phone_id = transition.next_phone_id.clone();
+                async move {
+                    if activating_live_owner && let Some(ref owner_pid) = next_phone_id {
+                        let pending = dispatcher.inspect_live_recovery_pending(owner_pid).await?;
+                        Ok(pending)
+                    } else {
+                        Ok(0usize)
                     }
                 }
-                Ok(())
-            }
-        })
+            },
+            move |transition, pending, publish| {
+                let activating_live_owner = transition.next_live
+                    && (!transition.prev_live
+                        || transition.prev_phone_id != transition.next_phone_id);
+                let deactivating_live = transition.prev_live && !transition.next_live;
+
+                // Raise or cancel generation-fenced recovery BEFORE publishing new live settings
+                // (while still holding settings.mutation_lock) so overlapping saves can never let
+                // an older recovery task clear a newer fence or open intake prematurely.
+                let fence_gen = if activating_live_owner {
+                    if pending > 0 {
+                        Some(dispatcher_commit.raise_recovery_fence())
+                    } else {
+                        dispatcher_commit.cancel_active_recovery();
+                        None
+                    }
+                } else if deactivating_live {
+                    dispatcher_commit.cancel_active_recovery();
+                    None
+                } else {
+                    None
+                };
+
+                publish();
+
+                if let (Some(recovery_gen), Some(owner_pid)) =
+                    (fence_gen, transition.next_phone_id.as_deref())
+                {
+                    dispatcher_commit.spawn_fenced_recovery(owner_pid, pending, recovery_gen);
+                }
+            },
+        )
         .await;
 
     match result {
         Ok((view, transition)) => {
-            let pending = pending_to_recover.load(Ordering::SeqCst);
-            if transition.next_live
-                && pending > 0
-                && let Some(ref owner_pid) = transition.next_phone_id
-            {
-                state.dispatcher.spawn_fenced_recovery(owner_pid, pending);
-            } else if transition.prev_live
+            if transition.prev_live
                 && (!transition.next_live || transition.prev_phone_id != transition.next_phone_id)
             {
-                // Briefly drain in-flight live workers; any queued row whose owner or live mode
-                // no longer matches returns DeferredForOwner and stays safely pending in SQLite.
+                // Briefly wait for outgoing live workers to finish; any still-running worker
+                // remains tracked in active_message_ids so reactivation never duplicates sends
+                // and OwnerMismatch preserves queued messages for the new active owner.
                 let _ = state.dispatcher.drain(Duration::from_secs(2)).await;
             }
             Json(view).into_response()
         }
         Err(SettingsError::Validation(msg)) => {
-            if fenced_flag.load(Ordering::SeqCst) {
-                state.dispatcher.abort_recovery_fence();
-            }
             (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
         }
-        Err(SettingsError::Storage(StorageError::UnownedPendingMigration(count))) => {
-            if fenced_flag.load(Ordering::SeqCst) {
-                state.dispatcher.abort_recovery_fence();
-            }
-            (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": format!(
-                        "Cannot activate live mode while {count} legacy unowned pending webhook row(s) exist in SQLite; assign or clear them first."
-                    )
-                })),
-            )
-                .into_response()
-        }
+        Err(SettingsError::Storage(StorageError::UnownedPendingMigration(count))) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "Cannot activate live mode while {count} legacy unowned pending webhook row(s) exist in SQLite; assign or clear them first."
+                )
+            })),
+        )
+            .into_response(),
         Err(SettingsError::Storage(err)) => {
-            if fenced_flag.load(Ordering::SeqCst) {
-                state.dispatcher.abort_recovery_fence();
-            }
             tracing::error!(error = %err, "Failed to persist WhatsApp settings");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

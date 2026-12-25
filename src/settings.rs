@@ -489,17 +489,22 @@ impl RuntimeSettings {
         }
     }
 
-    /// Serialized snapshot-validate-persist-publish flow for WhatsApp settings, with an optional
-    /// pre-publish hook used to fence/validate durable inbox recovery before opening live intake.
-    pub async fn update_whatsapp_coordinated<F, Fut>(
+    /// Serialized snapshot-validate-persist-publish flow for WhatsApp settings, with:
+    /// - `before_persist`: pre-commit validation/inspection run before SQLite write (side-effect free on error)
+    /// - `on_commit`: synchronous post-persist coordinator invoked under `mutation_lock` with a
+    ///   `publish` callback so intake recovery fences can be raised BEFORE exposing live settings
+    ///   and recovery tasks spawned strictly serialized with subsequent saves.
+    pub async fn update_whatsapp_coordinated<T, FPrep, FutPrep, FCommit>(
         &self,
         storage: &StateStore,
         patch: WhatsAppSettingsPatch,
-        before_publish: F,
+        before_persist: FPrep,
+        on_commit: FCommit,
     ) -> Result<(WhatsAppSettingsView, WhatsAppTransition), SettingsError>
     where
-        F: FnOnce(&WhatsAppTransition) -> Fut,
-        Fut: std::future::Future<Output = Result<(), SettingsError>>,
+        FPrep: FnOnce(&WhatsAppTransition) -> FutPrep,
+        FutPrep: std::future::Future<Output = Result<T, SettingsError>>,
+        FCommit: FnOnce(&WhatsAppTransition, T, &mut dyn FnMut()),
     {
         let _mutation_guard = self.mutation_lock.lock().await;
         let (run_mode, prev) = {
@@ -655,14 +660,20 @@ impl RuntimeSettings {
             next_phone_id: next.phone_id.clone(),
         };
 
-        before_publish(&transition).await?;
+        let prep_data = before_persist(&transition).await?;
 
         storage.set_settings_batch(db_updates).await?;
 
-        {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            guard.whatsapp = next;
-        }
+        let mut next_slot = Some(next);
+        let inner = &self.inner;
+        let mut publish = || {
+            if let Some(val) = next_slot.take() {
+                let mut guard = inner.write().unwrap_or_else(|p| p.into_inner());
+                guard.whatsapp = val;
+            }
+        };
+        on_commit(&transition, prep_data, &mut publish);
+        publish();
 
         Ok((self.whatsapp_masked_view(), transition))
     }
@@ -674,7 +685,12 @@ impl RuntimeSettings {
         patch: WhatsAppSettingsPatch,
     ) -> Result<WhatsAppSettingsView, SettingsError> {
         let (view, _) = self
-            .update_whatsapp_coordinated(storage, patch, |_| async { Ok(()) })
+            .update_whatsapp_coordinated(
+                storage,
+                patch,
+                |_| async { Ok(()) },
+                |_, (), publish| publish(),
+            )
             .await?;
         Ok(view)
     }

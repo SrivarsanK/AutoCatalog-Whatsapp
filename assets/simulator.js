@@ -396,7 +396,7 @@
       const customCsv = els.customCsvInput.value.trim();
       const response = await fetch("/api/simulate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: apiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           session_id: requestSessionId,
           message: trimmed,
@@ -946,7 +946,18 @@
         const idx = state.inventory.findIndex(
           (i) => i.sku.toLowerCase() === originalSku.toLowerCase()
         );
-        if (idx >= 0) state.inventory[idx] = payload;
+        if (idx < 0) {
+          setFeedback(els.productSaveFeedback, `SKU ${originalSku} was not found.`, "err");
+          return;
+        }
+        const skuConflict = state.inventory.some(
+          (i, iIdx) => iIdx !== idx && i.sku.toLowerCase() === lowerSku
+        );
+        if (skuConflict) {
+          setFeedback(els.productSaveFeedback, `SKU ${payload.sku} already exists.`, "err");
+          return;
+        }
+        state.inventory[idx] = payload;
       } else if (state.inventory.some((i) => i.sku.toLowerCase() === lowerSku)) {
         setFeedback(els.productSaveFeedback, `SKU ${payload.sku} already exists.`, "err");
         return;
@@ -1061,6 +1072,108 @@
     }
   }
 
+  function parseCsvRowsClient(csvText) {
+    const clean = String(csvText || "").replace(/^\uFEFF/, "");
+    const rows = [];
+    let row = [];
+    let cell = "";
+    let inQuotes = false;
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (clean[i + 1] === '"') {
+            cell += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          cell += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ",") {
+        row.push(cell);
+        cell = "";
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && clean[i + 1] === "\n") i += 1;
+        row.push(cell);
+        if (row.some((v) => v.trim() !== "")) rows.push(row);
+        row = [];
+        cell = "";
+      } else {
+        cell += ch;
+      }
+    }
+    if (inQuotes) {
+      throw new Error("Malformed CSV: unterminated quoted field.");
+    }
+    row.push(cell);
+    if (row.some((v) => v.trim() !== "")) rows.push(row);
+    return rows;
+  }
+
+  function parseCatalogCsvClient(csvText) {
+    const rows = parseCsvRowsClient(csvText);
+    if (rows.length < 2) {
+      throw new Error("CSV must include a header row and at least one product row.");
+    }
+    const headers = rows[0].map((h) => h.trim().toLowerCase().replace(/\s+/g, "_"));
+    const findCol = (aliases) => headers.findIndex((h) => aliases.includes(h));
+    const idxSku = findCol(["sku", "id", "code", "product_code", "retailer_id"]);
+    const idxName = findCol(["name", "title", "product_name", "item", "product"]);
+    const idxCat = findCol(["category", "type", "collection"]);
+    const idxDesc = findCol(["description", "desc", "details"]);
+    const idxKw = findCol(["keywords", "tags", "search_terms"]);
+    const idxPrice = findCol(["price", "mrp", "cost", "amount", "rate"]);
+    const idxCur = findCol(["currency"]);
+    const idxStock = findCol(["stock", "qty", "quantity", "inventory", "available"]);
+    const idxImg = findCol(["image_url", "image", "photo", "image_link"]);
+    const idxUpi = findCol(["upi_link", "upi", "payment_link", "link"]);
+
+    if (idxName < 0) {
+      throw new Error("CSV header must contain a `name` (or `title` / `product_name`) column.");
+    }
+
+    const get = (r, idx) => (idx >= 0 && idx < r.length ? String(r[idx] || "").trim() : "");
+    const items = [];
+    for (let i = 1; i < rows.length; i += 1) {
+      const r = rows[i];
+      const name = get(r, idxName);
+      if (!name) continue;
+      const rawPrice = get(r, idxPrice);
+      let price = null;
+      if (rawPrice !== "") {
+        const cleaned = rawPrice.replace(/[₹,$]/g, "").replace(/\b(rs\.?|inr)\b/gi, "").trim();
+        const p = Number(cleaned);
+        if (Number.isFinite(p) && p >= 0) price = p;
+      }
+      const rawStock = get(r, idxStock);
+      let stock = null;
+      if (rawStock !== "") {
+        const n = Number(rawStock);
+        if (Number.isFinite(n) && Number.isInteger(n) && n >= 0) stock = n;
+      }
+      items.push({
+        sku: get(r, idxSku),
+        name,
+        category: get(r, idxCat),
+        description: get(r, idxDesc),
+        keywords: get(r, idxKw),
+        price,
+        currency: get(r, idxCur) || "INR",
+        stock,
+        image_url: get(r, idxImg) || null,
+        upi_link: get(r, idxUpi) || null,
+      });
+    }
+    if (items.length === 0) {
+      throw new Error("No valid product rows found in CSV.");
+    }
+    return items;
+  }
+
   async function runCsvImport() {
     const csv = els.bulkCsvTextarea.value.trim();
     if (!csv) {
@@ -1068,12 +1181,62 @@
       return;
     }
     if (!state.adminWritable) {
-      els.customCsvInput.value = csv;
-      setFeedback(
-        els.csvImportFeedback,
-        "Loaded CSV into your local Chat Simulator sandbox. Set ADMIN_DASHBOARD_TOKEN to persist in SQLite.",
-        "ok"
-      );
+      try {
+        const mode = els.csvImportMode.value === "upsert" ? "upsert" : "replace";
+        const parsed = parseCatalogCsvClient(csv);
+        const usedSkus = new Set(
+          (mode === "upsert" ? state.inventory : [])
+            .map((p) => p.sku.toLowerCase())
+            .filter(Boolean)
+        );
+        for (const p of parsed) {
+          if (p.sku) usedSkus.add(p.sku.toLowerCase());
+        }
+        let nextSeq = 1;
+        for (const p of parsed) {
+          if (!p.sku) {
+            let candidate = "";
+            do {
+              candidate = `SKU-${String(nextSeq).padStart(3, "0")}`;
+              nextSeq += 1;
+            } while (usedSkus.has(candidate.toLowerCase()));
+            p.sku = candidate;
+            usedSkus.add(candidate.toLowerCase());
+          }
+        }
+        if (mode === "replace") {
+          const deduped = [];
+          const seen = new Map();
+          for (const p of parsed) {
+            const key = p.sku.toLowerCase();
+            if (seen.has(key)) {
+              deduped[seen.get(key)] = p;
+            } else {
+              seen.set(key, deduped.length);
+              deduped.push(p);
+            }
+          }
+          state.inventory = deduped;
+        } else {
+          for (const p of parsed) {
+            const key = p.sku.toLowerCase();
+            const existingIdx = state.inventory.findIndex((i) => i.sku.toLowerCase() === key);
+            if (existingIdx >= 0) {
+              state.inventory[existingIdx] = p;
+            } else {
+              state.inventory.push(p);
+            }
+          }
+        }
+        syncLocalSandboxCatalogToSimulator();
+        setFeedback(
+          els.csvImportFeedback,
+          `Imported ${parsed.length} products into local browser sandbox (${state.inventory.length} total, active in Chat Simulator). Set ADMIN_DASHBOARD_TOKEN to persist in SQLite.`,
+          "ok"
+        );
+      } catch (err) {
+        setFeedback(els.csvImportFeedback, err.message || "Invalid CSV format.", "err");
+      }
       return;
     }
     els.runCsvImportBtn.disabled = true;

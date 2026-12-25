@@ -528,6 +528,42 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
+    /// Load a single webhook row only if it is still `status = 'pending'` and owned by `phone_id`.
+    /// Used by runtime reactivation recovery after waiting on an in-flight worker so completed
+    /// rows are never replayed while deferred rows are cleanly resumed.
+    pub async fn load_pending_message_by_id(
+        &self,
+        phone_id: &str,
+        message_id: &str,
+    ) -> Result<Option<PendingWebhookMessage>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let owner_phone_id = phone_id.to_owned();
+        let msg_id = message_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let row = guard
+                .query_row(
+                    "SELECT message_id, sender, body
+                     FROM processed_messages
+                     WHERE message_id = ?1 AND status = 'pending' AND phone_id = ?2 AND sender != ''",
+                    params![msg_id, owner_phone_id],
+                    |row| {
+                        Ok(PendingWebhookMessage {
+                            message_id: row.get(0)?,
+                            sender: row.get(1)?,
+                            text: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
     /// Load up to `limit` unfinished (`status = 'pending'`) webhook messages for a single sender
     /// owned by `phone_id` in exact insertion (`rowid ASC`) order for bounded halted-sender recovery.
     pub async fn load_pending_messages_for_sender_limit(
@@ -925,12 +961,31 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
-    /// Atomically replace all SQLite `catalog_items` (and optionally persist the synced Google
-    /// Sheet URL + sync timestamp in the exact same transaction so source & rows never diverge).
+    /// Atomically replace all SQLite `catalog_items` (and persist Google Sheet sync metadata
+    /// in the exact same transaction, even when `SHEET_CSV_URL` comes from the environment and
+    /// `sheet_url` is `None`).
     pub async fn replace_all_catalog_items_with_sheet(
         &self,
         products: Vec<Product>,
         sheet_url: Option<String>,
+    ) -> Result<(usize, CatalogSnapshot), StorageError> {
+        self.replace_all_catalog_items_inner(products, sheet_url, true)
+            .await
+    }
+
+    pub async fn replace_all_catalog_items(
+        &self,
+        products: Vec<Product>,
+    ) -> Result<(usize, CatalogSnapshot), StorageError> {
+        self.replace_all_catalog_items_inner(products, None, false)
+            .await
+    }
+
+    async fn replace_all_catalog_items_inner(
+        &self,
+        products: Vec<Product>,
+        sheet_url: Option<String>,
+        record_sheet_sync: bool,
     ) -> Result<(usize, CatalogSnapshot), StorageError> {
         let conn = Arc::clone(&self.conn);
         let now = unix_now_secs();
@@ -969,7 +1024,7 @@ impl StateStore {
                     params![url, now],
                 )?;
             }
-            if sheet_url.is_some() {
+            if record_sheet_sync {
                 tx.execute(
                     "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
                      VALUES ('sheet_last_sync_at', ?1, ?2)",
@@ -988,14 +1043,6 @@ impl StateStore {
         })
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
-    }
-
-    pub async fn replace_all_catalog_items(
-        &self,
-        products: Vec<Product>,
-    ) -> Result<(usize, CatalogSnapshot), StorageError> {
-        self.replace_all_catalog_items_with_sheet(products, None)
-            .await
     }
 
     /// Atomically upsert a batch of products by SKU into SQLite `catalog_items`, enforcing

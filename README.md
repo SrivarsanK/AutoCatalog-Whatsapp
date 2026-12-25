@@ -154,7 +154,15 @@ For **live production WhatsApp traffic** on Render:
 2. Attach a **Render Persistent Disk** (for example mounted at `/var/data`) and set `DB_PATH=/var/data/autocatalog.db` so SQLite retains customer language preferences and `message.id` deduplication history across restarts.
 3. Set `SIMULATOR_ONLY=false` and configure `APP_SECRET`, `VERIFY_TOKEN`, `WA_TOKEN`, `PHONE_ID`, and `SHEET_CSV_URL` (plus optional `CATALOG_ID` and `ADMIN_PHONE`).
 4. Verify `GET /health` reports `"status": "ok"` and `"transport": "meta_cloud"` before pointing Meta Webhooks to `/webhook`.
-5. Before rolling back to an earlier release without SQLite inbox recovery, stop webhook traffic, wait for graceful shutdown to finish, AND explicitly verify the inbox is empty (`GET /health` reports `inbox.pending_messages == 0` and `inbox.halted_senders == 0` before shutdown, and shutdown logs report `0 pending SQLite webhook messages remaining`, or `SELECT COUNT(*) FROM processed_messages WHERE status = 'pending'` returns `0`). Do not assume a non-timed-out shutdown means an empty inbox if recovery waits were cancelled on shutdown.
+
+#### Rollback Checklist (Before Downgrading to an Earlier Release)
+
+Older pre-Studio releases read WhatsApp credentials and catalog sources exclusively from startup environment variables and ignore SQLite `merchant_settings` and `catalog_items`. Even when the webhook inbox is empty, rolling back without reconciling the process environment can silently reactivate a paused or cleared WhatsApp number or revert the storefront to an older Google Sheet or bundled sample catalog.
+
+Before rolling back to an earlier release:
+1. **Isolate live webhook traffic & drain the SQLite inbox to 0 pending:** Stop inbound webhook delivery, wait for graceful shutdown to finish, and explicitly verify the inbox is empty (`GET /health` reports `inbox.pending_messages == 0` and `inbox.halted_senders == 0` before shutdown, and shutdown logs report `0 pending SQLite webhook messages remaining`, or `SELECT COUNT(*) FROM processed_messages WHERE status = 'pending'` returns `0`). Do not assume a non-timed-out shutdown means an empty inbox if recovery waits were cancelled on shutdown.
+2. **Audit and reconcile rollback environment variables:** Inspect `WA_TOKEN`, `PHONE_ID`, `APP_SECRET`, `VERIFY_TOKEN`, `CATALOG_ID`, `ADMIN_PHONE`, and `SHEET_CSV_URL` on the target deployment BEFORE starting the older binary. If Studio paused live mode, cleared credentials, or switched to a replacement `PHONE_ID`, remove or update stale env credentials (or set `SIMULATOR_ONLY=true` / `ALLOW_DRY_RUN_TRANSPORT=true`) so the older binary cannot resume a paused or superseded number on startup.
+3. **Preserve managed SQLite catalog items if needed:** Export active SQLite products via `GET /api/catalog/export-sheet-csv` (with `ADMIN_DASHBOARD_TOKEN`) and publish them to `SHEET_CSV_URL` if the older binary must serve the updated inventory.
 
 ### GitHub Container Registry (GHCR)
 
