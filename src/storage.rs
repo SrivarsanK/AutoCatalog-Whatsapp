@@ -960,6 +960,7 @@ impl StateStore {
             }
             let rev = bump_catalog_revision_tx(&tx, now)?;
             let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
             tx.commit()?;
             Ok(snapshot)
         })

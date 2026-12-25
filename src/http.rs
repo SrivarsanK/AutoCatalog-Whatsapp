@@ -3168,4 +3168,126 @@ mod tests {
         assert!(s1.contains("हिंदी"));
         dispatcher.shutdown_recovery();
     }
+
+    #[tokio::test]
+    async fn pause_and_overlapping_resume_while_deferring_worker_is_active_preserves_fifo() {
+        use std::sync::atomic::AtomicBool;
+
+        struct BarrierDeferTransport {
+            active: AtomicBool,
+            in_send: tokio::sync::Notify,
+            release_send: tokio::sync::Notify,
+            replies: std::sync::Mutex<Vec<OutboundReply>>,
+        }
+        impl WhatsAppTransport for BarrierDeferTransport {
+            fn send<'a>(
+                &'a self,
+                reply: &'a OutboundReply,
+            ) -> crate::whatsapp::BoxFuture<'a, Result<(), crate::whatsapp::TransportError>>
+            {
+                Box::pin(async move {
+                    if !self.active.load(Ordering::SeqCst) {
+                        self.in_send.notify_one();
+                        self.release_send.notified().await;
+                        return Err(crate::whatsapp::TransportError::LiveDeliveryPaused);
+                    }
+                    self.replies.lock().expect("replies").push(reply.clone());
+                    Ok(())
+                })
+            }
+
+            fn check_owner_active(
+                &self,
+                _owner_phone_id: &str,
+            ) -> Result<(), crate::whatsapp::TransportError> {
+                Ok(())
+            }
+        }
+
+        let storage = StateStore::open(":memory:").expect("sqlite");
+        let bot = Arc::new(BotEngine::new(
+            Arc::new(CatalogStore::bundled(300)),
+            storage.clone(),
+            Arc::new(AdminNotifier::new(None)),
+            KeyedLimiter::per_minute(60),
+            ReplyMode::TextCard,
+            None,
+        ));
+        let transport = Arc::new(BarrierDeferTransport {
+            active: AtomicBool::new(false),
+            in_send: tokio::sync::Notify::new(),
+            release_send: tokio::sync::Notify::new(),
+            replies: std::sync::Mutex::new(Vec::new()),
+        });
+        let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport.clone(), 4)
+            .with_recovery_retry_base(Duration::from_millis(15));
+
+        assert!(
+            storage
+                .enqueue_webhook_message("wamid.ovl.1", "phone_ovl", "919555444333", "hi", 86_400)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .enqueue_webhook_message(
+                    "wamid.ovl.2",
+                    "phone_ovl",
+                    "919555444333",
+                    "hindi",
+                    86_400
+                )
+                .await
+                .unwrap()
+        );
+
+        {
+            let mut queues = dispatcher.sender_queues.lock().expect("queues lock");
+            dispatcher.insert_and_spawn_worker(
+                &mut queues,
+                "919555444333".to_owned(),
+                vec![
+                    QueuedMessage {
+                        message_id: "wamid.ovl.1".to_owned(),
+                        owner_phone_id: "phone_ovl".to_owned(),
+                        sender: "919555444333".to_owned(),
+                        text: "hi".to_owned(),
+                        context: DispatchContext::Live,
+                    },
+                    QueuedMessage {
+                        message_id: "wamid.ovl.2".to_owned(),
+                        owner_phone_id: "phone_ovl".to_owned(),
+                        sender: "919555444333".to_owned(),
+                        text: "hindi".to_owned(),
+                        context: DispatchContext::Live,
+                    },
+                ],
+            );
+        }
+
+        // Wait until worker is actively mid-send on M1 (with M2 still queued behind it!), then
+        // start overlapping `resume_pending` BEFORE releasing the deferring worker!
+        transport.in_send.notified().await;
+        transport.active.store(true, Ordering::SeqCst);
+        let d_resume = dispatcher.clone();
+        let resume_handle = tokio::spawn(async move { d_resume.resume_pending("phone_ovl").await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        transport.release_send.notify_one();
+
+        let resumed = resume_handle
+            .await
+            .expect("join resume")
+            .expect("resume ok");
+        assert!(resumed >= 2);
+        assert!(dispatcher.drain(Duration::from_secs(3)).await);
+        assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+
+        let sent = transport.replies.lock().expect("replies").clone();
+        assert_eq!(sent.len(), 2);
+        let s0 = serde_json::to_string(&sent[0]).expect("s0");
+        let s1 = serde_json::to_string(&sent[1]).expect("s1");
+        assert!(s0.contains("Welcome") || s0.contains("Catalog"));
+        assert!(s1.contains("हिंदी"));
+        dispatcher.shutdown_recovery();
+    }
 }

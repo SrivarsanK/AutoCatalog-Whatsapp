@@ -501,10 +501,7 @@
     }
   }
 
-  function renderWhatsAppSettings(view) {
-    const webhookUrl = `${window.location.origin}${view.webhook_path || "/webhook"}`;
-    els.webhookUrlInput.value = webhookUrl;
-
+  function renderWhatsAppModeStatus(view) {
     const isLive = view.effective_transport === "meta_cloud";
     els.transportBadge.textContent = isLive ? "Live Cloud API" : "Simulator Mode";
     els.transportBadge.className = isLive ? "badge badge-ok" : "badge badge-neutral";
@@ -529,6 +526,12 @@
       pill.textContent = `${ok ? "Ready" : "Missing"}: ${f.label}`;
       els.waReadinessList.appendChild(pill);
     }
+  }
+
+  function renderWhatsAppSettings(view) {
+    const webhookUrl = `${window.location.origin}${view.webhook_path || "/webhook"}`;
+    els.webhookUrlInput.value = webhookUrl;
+    renderWhatsAppModeStatus(view);
 
     if (view.persistence_note) {
       els.waPersistenceNote.textContent = view.persistence_note;
@@ -589,7 +592,9 @@
         setFeedback(els.waModeFeedback, res.data.error || "Could not switch mode.", "err");
         return;
       }
-      renderWhatsAppSettings(res.data);
+      // Update only transport mode & readiness badges so unsaved credential/settings edits
+      // and clearFlags in the form below are preserved.
+      renderWhatsAppModeStatus(res.data);
       setFeedback(
         els.waModeFeedback,
         liveMode
@@ -1211,7 +1216,7 @@
           .replace(/\s*(?:\/-|rupees?|rs\.?|inr)\s*$/i, "")
           .replace(/,/g, "")
           .trim();
-        if (cleaned !== "" && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(cleaned)) {
+        if (cleaned !== "" && /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(cleaned)) {
           const p = Number(cleaned);
           if (Number.isFinite(p) && p >= 0) price = p;
         }

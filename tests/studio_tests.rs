@@ -2512,6 +2512,182 @@ async fn intentional_empty_storefront_restore_requires_explicit_allow_empty() {
     assert_eq!(ok_sync.status(), StatusCode::OK);
     let ok_sync_json = body_json(ok_sync).await;
     assert_eq!(ok_sync_json["total_items"], 0);
+
+    // Unknown import mode must be rejected with 400 (never fall through to destructive replace!).
+    let bad_mode = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "empty-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "csv": header_only_csv,
+                        "mode": "upsrt",
+                        "allow_empty": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn slow_sheet_sync_returns_conflict_when_storefront_changed_mid_fetch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_srv = Arc::clone(&entered);
+    let release_srv = Arc::clone(&release);
+    let slow_sheet = Router::new().route(
+        "/slow-sheet.csv",
+        get(move || {
+            let entered_srv = Arc::clone(&entered_srv);
+            let release_srv = Arc::clone(&release_srv);
+            async move {
+                entered_srv.notify_one();
+                release_srv.notified().await;
+                "sku,name,price,currency\nOLD-1,Stale Sheet Item,100,INR\n"
+            }
+        }),
+    );
+    let sheet_base = spawn_mock_server(slow_sheet).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ALLOW_INSECURE_SHEET_URL", "true"),
+        ("ADMIN_DASHBOARD_TOKEN", "sync-conflict-tok"),
+    ]);
+    let app = build_router(build_app_state(cfg).expect("state"));
+
+    let app_sync = app.clone();
+    let sheet_url = format!("{sheet_base}/slow-sheet.csv");
+    let sync_task = tokio::spawn(async move {
+        app_sync
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/sync-sheet")
+                    .header("x-admin-token", "sync-conflict-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "sheet_csv_url": sheet_url }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+
+    // Wait until slow Sheet fetch is in flight, then commit a newer CSV replacement!
+    entered.notified().await;
+    let newer_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "sync-conflict-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "csv": "sku,name,price,currency\nNEW-99,Fresh Storefront,999,INR\n",
+                        "mode": "replace"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(newer_resp.status(), StatusCode::OK);
+
+    // Release slow fetch -> MUST fail with 409 Conflict without overwriting NEW-99!
+    release.notify_one();
+    let stale_resp = sync_task.await.expect("join sync task");
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/catalog/items")
+                .header("x-admin-token", "sync-conflict-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = body_json(list_resp).await;
+    assert_eq!(list_json["total_items"], 1);
+    assert_eq!(list_json["items"][0]["sku"], "NEW-99");
+    assert!(
+        list_json["sheet_csv_url"].is_null(),
+        "aborted stale Sheet sync must not persist its stale sheet_csv_url"
+    );
+}
+
+#[tokio::test]
+async fn deleting_from_oversized_inherited_sheet_rejects_without_initializing_sqlite() {
+    let huge_desc = "x".repeat(2_200_000);
+    let oversized_csv = format!(
+        "sku,name,category,description,keywords,price,currency,stock\nSMALL-1,Small Item,Cat,ok,kw,100,INR,5\nHUGE-1,Huge Item,Cat,{huge_desc},kw,200,INR,5\n"
+    );
+    let csv_for_srv = oversized_csv.clone();
+    let sheet_srv = Router::new().route("/big.csv", get(move || async move { csv_for_srv }));
+    let sheet_base = spawn_mock_server(sheet_srv).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("SHEET_CSV_URL", &format!("{sheet_base}/big.csv")),
+        ("ADMIN_DASHBOARD_TOKEN", "del-size-tok"),
+    ]);
+    let state = build_app_state(cfg).expect("state");
+    let storage = state.storage.clone();
+    let app = build_router(state);
+
+    // Inherited SHEET_CSV_URL (> 2 MiB, <= 16 MiB) loads cleanly on read without Studio init.
+    let list_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/catalog/items")
+                .header("x-admin-token", "del-size-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_ok.status(), StatusCode::OK);
+    let list_json = body_json(list_ok).await;
+    assert_eq!(list_json["total_items"], 2);
+
+    // Attempting to delete SMALL-1 would leave HUGE-1 (> 2 MiB) in SQLite -> must fail with 400
+    // AND must NOT initialize SQLite catalog_initialized!
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/catalog/items/SMALL-1")
+                .header("x-admin-token", "del-size-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !storage.is_catalog_initialized().await.expect("check init"),
+        "rejected oversized delete must roll back without initializing SQLite"
+    );
 }
 
 #[derive(Clone)]

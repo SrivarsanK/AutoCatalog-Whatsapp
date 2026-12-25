@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -40,6 +41,7 @@ pub struct StudioRuntime {
     pub test_action_limiter: KeyedLimiter,
     pub auth_fail_limiter: FailurePenaltyLimiter,
     pub catalog_mutation_lock: AsyncMutex<()>,
+    pub catalog_mutation_epoch: AtomicU64,
 }
 
 impl StudioRuntime {
@@ -56,6 +58,7 @@ impl StudioRuntime {
             test_action_limiter: KeyedLimiter::per_minute(12),
             auth_fail_limiter: FailurePenaltyLimiter::per_minute(15),
             catalog_mutation_lock: AsyncMutex::new(()),
+            catalog_mutation_epoch: AtomicU64::new(0),
         })
     }
 
@@ -774,6 +777,10 @@ async fn create_catalog_item_handler(
             .await
         {
             Ok(snapshot) => {
+                state_bg
+                    .studio
+                    .catalog_mutation_epoch
+                    .fetch_add(1, Ordering::SeqCst);
                 publish_catalog_snapshot(&state_bg, &snapshot).await;
                 Ok(snapshot)
             }
@@ -881,6 +888,10 @@ async fn update_catalog_item_handler(
             .await
         {
             Ok(snapshot) => {
+                state_bg
+                    .studio
+                    .catalog_mutation_epoch
+                    .fetch_add(1, Ordering::SeqCst);
                 publish_catalog_snapshot(&state_bg, &snapshot).await;
                 Ok(snapshot)
             }
@@ -967,6 +978,10 @@ async fn delete_catalog_item_handler(
         };
         match state_bg.storage.delete_catalog_item(&sku_bg, Some(seed)).await {
             Ok(snapshot) => {
+                state_bg
+                    .studio
+                    .catalog_mutation_epoch
+                    .fetch_add(1, Ordering::SeqCst);
                 publish_catalog_snapshot(&state_bg, &snapshot).await;
                 Ok(snapshot)
             }
@@ -1000,6 +1015,16 @@ async fn delete_catalog_item_handler(
         Err(Ok(StorageError::NotFound(missing))) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Product SKU `{missing}` was not found") })),
+        )
+            .into_response(),
+        Err(Ok(StorageError::CatalogSizeExceeded(max))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Seeded catalog export exceeds maximum supported size of {} MiB; migrate a trimmed CSV via Studio import first",
+                    max / (1024 * 1024)
+                )
+            })),
         )
             .into_response(),
         Err(Ok(err)) => {
@@ -1036,6 +1061,10 @@ async fn sync_sheet_handler(
     ) {
         return resp;
     }
+
+    // Capture catalog mutation epoch BEFORE network I/O so a slow or disconnected Sheet fetch
+    // can never overwrite a newer storefront switch or edit committed while this fetch ran.
+    let start_epoch = state.studio.catalog_mutation_epoch.load(Ordering::SeqCst);
 
     let requested_url = req
         .sheet_csv_url
@@ -1092,22 +1121,36 @@ async fn sync_sheet_handler(
 
     let normalized_products = normalize_imported_skus(products, &[]);
     // Detach SQLite commit + metadata + cache publication together so an HTTP client disconnect
-    // mid-sync never leaves SQLite ahead of the in-memory catalog or sync settings cache.
+    // mid-sync never leaves SQLite ahead of the in-memory catalog or sync settings cache, while
+    // rejecting stale commits if another catalog mutation landed during the network fetch.
     let state_bg = state.clone();
     let persist_url_bg = persist_url.clone();
     let commit_res = match tokio::spawn(async move {
         let _mutation_guard = state_bg.studio.catalog_mutation_lock.lock().await;
+        if state_bg
+            .studio
+            .catalog_mutation_epoch
+            .load(Ordering::SeqCst)
+            != start_epoch
+        {
+            return Err(None);
+        }
         let (synced_count, snapshot) = state_bg
             .storage
             .replace_all_catalog_items_with_sheet(normalized_products, persist_url_bg.clone())
-            .await?;
+            .await
+            .map_err(Some)?;
+        state_bg
+            .studio
+            .catalog_mutation_epoch
+            .fetch_add(1, Ordering::SeqCst);
         state_bg
             .studio
             .settings
             .publish_sheet_sync_metadata(persist_url_bg, synced_count, snapshot.synced_at)
             .await;
         publish_catalog_snapshot(&state_bg, &snapshot).await;
-        Ok::<(usize, CatalogSnapshot), StorageError>((synced_count, snapshot))
+        Ok::<(usize, CatalogSnapshot), Option<StorageError>>((synced_count, snapshot))
     })
     .await
     {
@@ -1124,7 +1167,16 @@ async fn sync_sheet_handler(
 
     let (synced_count, snapshot) = match commit_res {
         Ok(res) => res,
-        Err(StorageError::CatalogFull(max)) => {
+        Err(None) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Catalog was updated by another operation while fetching the Google Sheet; retry sync to avoid overwriting newer changes."
+                })),
+            )
+                .into_response();
+        }
+        Err(Some(StorageError::CatalogFull(max))) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -1133,7 +1185,7 @@ async fn sync_sheet_handler(
             )
                 .into_response();
         }
-        Err(StorageError::CatalogSizeExceeded(max)) => {
+        Err(Some(StorageError::CatalogSizeExceeded(max))) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -1145,7 +1197,7 @@ async fn sync_sheet_handler(
             )
                 .into_response();
         }
-        Err(err) => {
+        Err(Some(err)) => {
             tracing::error!(error = %err, "Failed to atomically persist synced Google Sheet items and URL");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1214,8 +1266,22 @@ async fn import_csv_handler(
                 .into_response();
         }
     };
-    let mode = req.mode.trim().to_ascii_lowercase();
-    let is_upsert = mode == "upsert";
+    let normalized_mode = req.mode.trim().to_ascii_lowercase();
+    let is_upsert = match normalized_mode.as_str() {
+        "upsert" => true,
+        "replace" => false,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!(
+                        "Unsupported import mode `{other}` (expected `replace` or `upsert`)"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    };
     if parsed.is_empty() && (is_upsert || !req.allow_empty) {
         return (
             StatusCode::BAD_REQUEST,
@@ -1260,6 +1326,10 @@ async fn import_csv_handler(
         };
         match res {
             Ok((imported_count, snapshot)) => {
+                state_bg
+                    .studio
+                    .catalog_mutation_epoch
+                    .fetch_add(1, Ordering::SeqCst);
                 publish_catalog_snapshot(&state_bg, &snapshot).await;
                 Ok((imported_count, snapshot))
             }
