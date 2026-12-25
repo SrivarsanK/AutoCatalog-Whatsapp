@@ -178,6 +178,18 @@ pub enum TransportError {
     ApiStatus { status: u16, body: String },
 }
 
+impl TransportError {
+    /// True when the error reflects a transient outage (network, 429, or 5xx) eligible for
+    /// bounded durable retry rather than a permanent 4xx recipient/configuration rejection.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Network(_) => true,
+            Self::ApiStatus { status, .. } => *status == 429 || (500..=599).contains(status),
+            Self::NotConfigured => false,
+        }
+    }
+}
+
 /// Async transport seam: production sends to Meta Cloud API, simulator & tests capture in memory.
 pub trait WhatsAppTransport: Send + Sync {
     fn send<'a>(&'a self, reply: &'a OutboundReply) -> BoxFuture<'a, Result<(), TransportError>>;

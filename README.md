@@ -108,6 +108,8 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 | `WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN` | No | `30` | Per-IP failed webhook auth attempts/min before pre-body `429` block |
 | `TRUST_PROXY_HEADERS` | No | `false` | Set `true` behind a trusted edge/reverse proxy to read `CLIENT_IP_HEADER` (or rightmost `X-Forwarded-For` when unset) |
 | `CLIENT_IP_HEADER` | No | - | Optional edge client IP header when `TRUST_PROXY_HEADERS=true` (e.g. `cf-connecting-ip` on Cloudflare, `true-client-ip` on Render or Cloudflare Enterprise with Managed Transform, `fly-client-ip` on Fly.io; omit for rightmost `X-Forwarded-For` behind a single proxy) |
+| `MAX_PENDING_INBOX_MESSAGES` | No | `1000` | Maximum total pending SQLite webhook rows before `POST /webhook` returns `503` backpressure |
+| `MAX_PENDING_PER_SENDER` | No | `32` | Maximum pending SQLite rows and bounded worker queue depth per sender |
 | `SIMULATOR_ENABLED` | No | `false` in prod / `true` in `SIMULATOR_ONLY` | Controls whether `/`, `/api/catalog`, and `/api/simulate` are mounted |
 | `HOST` / `PORT` | No | `0.0.0.0` / `3000` | HTTP listen address |
 

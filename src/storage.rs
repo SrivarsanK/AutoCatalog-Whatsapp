@@ -10,6 +10,9 @@ use thiserror::Error;
 use crate::i18n::Lang;
 
 const PRUNE_EVERY_N_CLAIMS: u64 = 64;
+const DEFAULT_MAX_PENDING_INBOX: usize = 1_000;
+const DEFAULT_MAX_PENDING_PER_SENDER: usize = 32;
+const MAX_STORED_MESSAGE_CHARS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWebhookMessage {
@@ -26,6 +29,10 @@ pub enum StorageError {
     Worker(String),
     #[error("failed to create database directory: {0}")]
     Io(#[from] std::io::Error),
+    #[error("durable webhook inbox reached configured capacity ({0} pending rows)")]
+    InboxFull(usize),
+    #[error("sender reached configured pending inbox limit ({0} pending rows)")]
+    SenderInboxFull(usize),
     #[error(
         "found {0} legacy pending webhook message(s) without an owning phone_id; either assign their verified owner (`UPDATE processed_messages SET phone_id = '<PHONE_ID>' WHERE status = 'pending' AND phone_id = ''`) or clear abandoned test rows (`DELETE FROM processed_messages WHERE status = 'pending' AND phone_id = ''`) before starting live recovery"
     )]
@@ -33,17 +40,34 @@ pub enum StorageError {
 }
 
 /// Persistent SQLite store for hashed per-user language preferences and
-/// durable webhook `message.id` inbox/idempotency tracking (`pending` -> `completed`).
+/// bounded durable webhook `message.id` inbox/idempotency tracking (`pending` -> `completed|failed`).
 #[derive(Clone)]
 pub struct StateStore {
     conn: Arc<Mutex<Connection>>,
     claim_counter: Arc<AtomicU64>,
     max_language_rows: Option<usize>,
+    max_pending_messages: usize,
+    max_pending_per_sender: usize,
 }
 
 impl StateStore {
     pub fn open(path: &str) -> Result<Self, StorageError> {
         Self::open_with_language_cap(path, None)
+    }
+
+    /// Configure global and per-sender pending inbox backpressure caps.
+    pub fn with_inbox_limits(
+        mut self,
+        max_pending_messages: usize,
+        max_pending_per_sender: usize,
+    ) -> Self {
+        self.max_pending_messages = max_pending_messages.max(1);
+        self.max_pending_per_sender = max_pending_per_sender.max(1).min(self.max_pending_messages);
+        self
+    }
+
+    pub const fn max_pending_per_sender(&self) -> usize {
+        self.max_pending_per_sender
     }
 
     /// Open a bounded in-memory SQLite store (used to isolate unauthenticated simulator
@@ -84,6 +108,7 @@ impl StateStore {
                  sender TEXT NOT NULL DEFAULT '',
                  body TEXT NOT NULL DEFAULT '',
                  status TEXT NOT NULL DEFAULT 'completed',
+                 attempts INTEGER NOT NULL DEFAULT 0,
                  received_at INTEGER NOT NULL,
                  completed_at INTEGER
              );
@@ -96,13 +121,17 @@ impl StateStore {
 
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_processed_messages_status
-                 ON processed_messages(status, phone_id);",
+                 ON processed_messages(status, phone_id);
+             CREATE INDEX IF NOT EXISTS idx_processed_messages_pending_sender
+                 ON processed_messages(status, sender);",
         )?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             claim_counter: Arc::new(AtomicU64::new(0)),
             max_language_rows,
+            max_pending_messages: DEFAULT_MAX_PENDING_INBOX,
+            max_pending_per_sender: DEFAULT_MAX_PENDING_PER_SENDER,
         })
     }
 
@@ -162,7 +191,9 @@ impl StateStore {
     }
 
     /// Atomically persist a new Meta webhook message as `pending` scoped to `phone_id`
-    /// before returning HTTP 200. Returns `Ok(true)` if newly enqueued and `Ok(false)` on duplicate.
+    /// before returning HTTP 200, clamping stored body length and enforcing per-sender and
+    /// global pending caps so sustained lag cannot exhaust SQLite storage or RAM.
+    /// Returns `Ok(true)` if newly enqueued and `Ok(false)` on duplicate (even if inbox is full).
     pub async fn enqueue_webhook_message(
         &self,
         message_id: &str,
@@ -175,7 +206,9 @@ impl StateStore {
         let msg_id = message_id.to_owned();
         let phone_id_owned = phone_id.to_owned();
         let sender_owned = sender.to_owned();
-        let body_owned = body.to_owned();
+        let body_owned: String = body.chars().take(MAX_STORED_MESSAGE_CHARS).collect();
+        let max_pending = self.max_pending_messages;
+        let max_per_sender = self.max_pending_per_sender;
         let now = unix_now_secs();
         let should_prune = self
             .claim_counter
@@ -195,12 +228,93 @@ impl StateStore {
                 )?;
             }
 
+            let exists: Option<i64> = guard
+                .query_row(
+                    "SELECT 1 FROM processed_messages WHERE message_id = ?1",
+                    params![msg_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+
+            let sender_pending: i64 = guard.query_row(
+                "SELECT COUNT(*) FROM processed_messages WHERE status = 'pending' AND sender = ?1",
+                params![sender_owned],
+                |row| row.get(0),
+            )?;
+            if usize::try_from(sender_pending).unwrap_or(usize::MAX) >= max_per_sender {
+                return Err(StorageError::SenderInboxFull(max_per_sender));
+            }
+
+            let total_pending: i64 = guard.query_row(
+                "SELECT COUNT(*) FROM processed_messages WHERE status = 'pending' AND sender != ''",
+                [],
+                |row| row.get(0),
+            )?;
+            if usize::try_from(total_pending).unwrap_or(usize::MAX) >= max_pending {
+                return Err(StorageError::InboxFull(max_pending));
+            }
+
             let inserted = guard.execute(
-                "INSERT OR IGNORE INTO processed_messages (message_id, phone_id, sender, body, status, received_at)
-                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+                "INSERT OR IGNORE INTO processed_messages (message_id, phone_id, sender, body, status, attempts, received_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5)",
                 params![msg_id, phone_id_owned, sender_owned, body_owned, now],
             )?;
             Ok(inserted == 1)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Record a retryable delivery failure while preserving the durable `pending` row and payload
+    /// until `max_attempts` is exhausted. Returns `Ok(Some(attempts))` while the row remains
+    /// retryable, or `Ok(None)` once attempts hit `max_attempts` and the row is finalized as
+    /// `failed` (with payload fields wiped).
+    pub async fn record_retryable_failure(
+        &self,
+        message_id: &str,
+        max_attempts: u32,
+    ) -> Result<Option<u32>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let msg_id = message_id.to_owned();
+        let cap = max_attempts.max(1);
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            guard.execute(
+                "UPDATE processed_messages
+                 SET attempts = attempts + 1
+                 WHERE message_id = ?1 AND status = 'pending'",
+                params![msg_id],
+            )?;
+            let attempts: Option<i64> = guard
+                .query_row(
+                    "SELECT attempts FROM processed_messages WHERE message_id = ?1 AND status = 'pending'",
+                    params![msg_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match attempts {
+                Some(n) => {
+                    let count = u32::try_from(n).unwrap_or(u32::MAX);
+                    if count < cap {
+                        Ok(Some(count))
+                    } else {
+                        guard.execute(
+                            "UPDATE processed_messages
+                             SET status = 'failed', sender = '', body = '', completed_at = ?2
+                             WHERE message_id = ?1",
+                            params![msg_id, now],
+                        )?;
+                        Ok(None)
+                    }
+                }
+                None => Ok(None),
+            }
         })
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
@@ -242,6 +356,96 @@ impl StateStore {
         self.mark_message_finished(message_id, false).await
     }
 
+    /// Verify that no legacy unowned (`phone_id = ''`) pending rows exist before live recovery.
+    pub async fn check_unowned_pending_messages(&self, phone_id: &str) -> Result<(), StorageError> {
+        if phone_id.is_empty() {
+            return Ok(());
+        }
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let unowned_pending: i64 = guard.query_row(
+                "SELECT COUNT(*) FROM processed_messages
+                 WHERE status = 'pending' AND phone_id = '' AND sender != ''",
+                [],
+                |row| row.get(0),
+            )?;
+            if unowned_pending > 0 {
+                return Err(StorageError::UnownedPendingMigration(
+                    usize::try_from(unowned_pending).unwrap_or(usize::MAX),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Count pending rows owned specifically by `phone_id`.
+    pub async fn count_owned_pending_messages(
+        &self,
+        phone_id: &str,
+    ) -> Result<usize, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let owner = phone_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let count: i64 = guard.query_row(
+                "SELECT COUNT(*) FROM processed_messages
+                 WHERE status = 'pending' AND phone_id = ?1 AND sender != ''",
+                params![owner],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Load up to `limit` unfinished (`status = 'pending'`) rows owned by `phone_id` strictly after
+    /// `after_rowid` in insertion order so startup recovery stays strictly bounded in memory.
+    pub async fn load_pending_messages_chunk(
+        &self,
+        phone_id: &str,
+        after_rowid: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, PendingWebhookMessage)>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let owner_phone_id = phone_id.to_owned();
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let mut stmt = guard.prepare(
+                "SELECT rowid, message_id, sender, body
+                 FROM processed_messages
+                 WHERE status = 'pending' AND phone_id = ?1 AND sender != '' AND rowid > ?2
+                 ORDER BY rowid ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![owner_phone_id, after_rowid, limit_i64], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        PendingWebhookMessage {
+                            message_id: row.get(1)?,
+                            sender: row.get(2)?,
+                            text: row.get(3)?,
+                        },
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
     /// Load unfinished (`status = 'pending'`) webhook messages belonging strictly to `phone_id`
     /// in insertion order so a restart recovers only this business number's accepted work.
     /// Fails closed if legacy pending rows exist with an empty `phone_id` so they are never silently excluded.
@@ -249,26 +453,13 @@ impl StateStore {
         &self,
         phone_id: &str,
     ) -> Result<Vec<PendingWebhookMessage>, StorageError> {
+        self.check_unowned_pending_messages(phone_id).await?;
         let conn = Arc::clone(&self.conn);
         let owner_phone_id = phone_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let guard = conn
                 .lock()
                 .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
-
-            if !owner_phone_id.is_empty() {
-                let unowned_pending: i64 = guard.query_row(
-                    "SELECT COUNT(*) FROM processed_messages
-                     WHERE status = 'pending' AND phone_id = '' AND sender != ''",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if unowned_pending > 0 {
-                    return Err(StorageError::UnownedPendingMigration(
-                        usize::try_from(unowned_pending).unwrap_or(usize::MAX),
-                    ));
-                }
-            }
 
             let mut stmt = guard.prepare(
                 "SELECT message_id, sender, body
@@ -417,6 +608,12 @@ fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageErr
     if !cols.iter().any(|c| c == "status") {
         conn.execute(
             "ALTER TABLE processed_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "attempts") {
+        conn.execute(
+            "ALTER TABLE processed_messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }

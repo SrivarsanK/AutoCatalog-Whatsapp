@@ -51,7 +51,10 @@ pub fn build_app_state(config: Config) -> Result<AppState, Box<dyn std::error::E
         }
     };
 
-    let storage = StateStore::open(&config.db_path)?;
+    let storage = StateStore::open(&config.db_path)?.with_inbox_limits(
+        config.max_pending_inbox_messages,
+        config.max_pending_per_sender,
+    );
     // Isolate unauthenticated simulator session language rows in a bounded in-memory SQLite store
     // so public simulator traffic can never consume live database storage.
     let simulator_storage = StateStore::open_ephemeral_bounded(500)?;

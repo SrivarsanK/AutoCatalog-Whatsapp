@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use governor::clock::{Clock, DefaultClock};
-use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use governor::{DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota, RateLimiter};
 
 const CLEANUP_EVERY_N_CHECKS: u64 = 256;
 const MAX_TRACKED_PENALTY_KEYS: usize = 4_096;
@@ -83,24 +83,26 @@ impl KeyedLimiter {
 struct PenaltyState {
     entries: HashMap<String, (Instant, u32)>,
     /// Shared overflow counter incremented when `entries` is saturated with active blocks.
-    /// Once it reaches `max_failures` within `window`, unverified keys are blocked fail-closed
-    /// while recently HMAC-verified callers in `verified_ips` remain exempt (unless explicitly
-    /// blocked in `entries`).
+    /// Once it reaches `max_failures` within `window`, unverified callers are subject to a
+    /// bounded trickle throttle (`overflow_throttle`) rather than blanket rejection so genuine
+    /// new or expired-TTL Meta egress IPs can still reach HMAC verification and earn trust.
     overflow: Option<(Instant, u32)>,
-    /// Bounded allowset of recently authenticated client IPs (populated after valid webhook HMAC).
+    /// Bounded allowset of recently authenticated client IPs (populated after valid webhook auth).
     verified_ips: HashMap<String, Instant>,
 }
 
-/// Bounded per-client failed-authentication penalty limiter with an enforceable overflow policy.
+/// Bounded per-client failed-authentication penalty limiter with bounded overflow throttling.
 ///
-/// Legitimate callers only invoke `is_blocked` (read-only) and never consume failure budget.
-/// Only failed authentication attempts call `record_failure`; once a client reaches `max_failures`
-/// within `window`, subsequent requests are rejected before reading bodies. When all `max_entries`
-/// slots hold active blocks, overflow failures accumulate in a shared `overflow` window that
-/// blocks unverified callers fail-closed while preserving access for recently HMAC-verified IPs.
+/// Legitimate callers only invoke `is_blocked` (read-only on normal load) and never consume
+/// failure budget. Only failed authentication attempts call `record_failure`; once a client
+/// reaches `max_failures` within `window`, subsequent requests are rejected before reading bodies.
+/// When all `max_entries` slots hold active blocks, overflow failures engage a single bounded
+/// trickle limiter (`overflow_throttle`) for unverified callers so abusive floods stay throttled
+/// while genuine new or expired-TTL callers can still reach HMAC verification and establish trust.
 #[derive(Clone)]
 pub struct FailurePenaltyLimiter {
     state: Arc<StdMutex<PenaltyState>>,
+    overflow_throttle: Arc<DefaultDirectRateLimiter>,
     max_failures: u32,
     window: Duration,
     max_entries: usize,
@@ -116,20 +118,30 @@ impl FailurePenaltyLimiter {
     }
 
     pub fn with_capacity(max_failures: u32, window: Duration, max_entries: usize) -> Self {
+        let failures = max_failures.max(1);
+        let win = window.max(Duration::from_millis(1));
+        let throttle_period = win
+            .checked_div(failures)
+            .unwrap_or(Duration::from_millis(1))
+            .max(Duration::from_millis(1));
+        let overflow_quota = Quota::with_period(throttle_period)
+            .unwrap_or_else(|| Quota::per_minute(NonZeroU32::MIN))
+            .allow_burst(NonZeroU32::MIN);
         Self {
             state: Arc::new(StdMutex::new(PenaltyState {
                 entries: HashMap::new(),
                 overflow: None,
                 verified_ips: HashMap::new(),
             })),
-            max_failures: max_failures.max(1),
-            window: window.max(Duration::from_millis(1)),
+            overflow_throttle: Arc::new(RateLimiter::direct(overflow_quota)),
+            max_failures: failures,
+            window: win,
             max_entries: max_entries.max(1),
         }
     }
 
     /// Record a client IP that passed cryptographic webhook authentication so active Meta egress
-    /// IPs remain reachable if a distributed flood saturates the penalty table.
+    /// IPs remain completely unthrottled if a distributed flood saturates the penalty table.
     pub fn record_verified(&self, key: &str) {
         let mut st = self
             .state
@@ -153,26 +165,34 @@ impl FailurePenaltyLimiter {
     }
 
     pub fn is_blocked(&self, key: &str) -> bool {
-        let st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let overflow_active_for_caller = {
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if st.entries.get(key).is_some_and(|&(start, count)| {
-            start.elapsed() < self.window && count >= self.max_failures
-        }) {
-            return true;
-        }
+            if st.entries.get(key).is_some_and(|&(start, count)| {
+                start.elapsed() < self.window && count >= self.max_failures
+            }) {
+                return true;
+            }
 
-        if let Some((overflow_start, overflow_count)) = st.overflow
-            && overflow_start.elapsed() < self.window
-            && overflow_count >= self.max_failures
-        {
+            let overflow_active = st.overflow.is_some_and(|(start, count)| {
+                start.elapsed() < self.window && count >= self.max_failures
+            });
+            if !overflow_active {
+                return false;
+            }
+
             let recently_verified = st
                 .verified_ips
                 .get(key)
                 .is_some_and(|ts| ts.elapsed() < VERIFIED_IP_TTL);
-            return !recently_verified;
+            !recently_verified
+        };
+
+        if overflow_active_for_caller {
+            return self.overflow_throttle.check().is_err();
         }
 
         false
@@ -207,10 +227,6 @@ impl FailurePenaltyLimiter {
                 {
                     st.entries.remove(&oldest_unblocked);
                 } else {
-                    // All retained slots hold active blocks: preserve every active block and
-                    // account overflow failures in a bounded shared window (blocking unverified
-                    // callers fail-closed once the threshold is reached while keeping verified
-                    // Meta egress IPs unaffected).
                     let next_count = match st.overflow {
                         Some((start, count)) if start.elapsed() < self.window => {
                             let updated = count.saturating_add(1);
@@ -225,7 +241,7 @@ impl FailurePenaltyLimiter {
                     if next_count == self.max_failures {
                         tracing::warn!(
                             capacity = self.max_entries,
-                            "Webhook failed-auth penalty table saturated with active blocks; enabling bounded overflow block for unverified callers"
+                            "Webhook failed-auth penalty table saturated with active blocks; enabling bounded overflow throttling for unverified callers"
                         );
                     }
                     return;
@@ -242,7 +258,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failure_penalty_limiter_preserves_active_blocks_and_enforces_overflow_policy() {
+    fn failure_penalty_limiter_preserves_active_blocks_and_allows_genuine_auth_during_overflow() {
         let limiter = FailurePenaltyLimiter::with_capacity(2, Duration::from_secs(60), 2);
         limiter.record_verified("meta_verified_ip");
 
@@ -252,24 +268,30 @@ mod tests {
         assert!(limiter.is_blocked("attacker_blocked_1"));
         assert!(!limiter.is_blocked("attacker_partial"));
 
-        // A third key evicts the unblocked entry while preserving attacker_blocked_1.
         limiter.record_failure("attacker_blocked_2");
         limiter.record_failure("attacker_blocked_2");
         assert!(limiter.is_blocked("attacker_blocked_1"));
         assert!(limiter.is_blocked("attacker_blocked_2"));
 
-        // All capacity slots hold active blocks: overflow failures trigger the bounded overflow
-        // block after max_failures while keeping both active blocks and verified Meta IPs intact.
         limiter.record_failure("attacker_overflow_1");
-        assert!(!limiter.is_blocked("attacker_overflow_1"));
         limiter.record_failure("attacker_overflow_2");
         assert!(limiter.is_blocked("attacker_blocked_1"));
         assert!(limiter.is_blocked("attacker_blocked_2"));
-        assert!(limiter.is_blocked("attacker_overflow_2"));
-        assert!(limiter.is_blocked("unverified_new_ip"));
+        assert!(!limiter.is_blocked("meta_verified_ip"));
+
+        // First unverified caller gets the single bounded trickle slot to authenticate.
         assert!(
-            !limiter.is_blocked("meta_verified_ip"),
-            "recently HMAC-verified Meta egress IPs must stay reachable during overflow lockout"
+            !limiter.is_blocked("meta_new_egress_ip"),
+            "genuine new caller must get a bounded trickle slot to reach HMAC verification"
         );
+        // Follow-up unverified flood requests are throttled immediately.
+        assert!(
+            limiter.is_blocked("attacker_flood_ip"),
+            "subsequent unverified flood requests must be throttled during overflow"
+        );
+        // Once the genuine caller authenticates and calls record_verified, it runs unthrottled.
+        limiter.record_verified("meta_new_egress_ip");
+        assert!(!limiter.is_blocked("meta_new_egress_ip"));
+        assert!(!limiter.is_blocked("meta_new_egress_ip"));
     }
 }

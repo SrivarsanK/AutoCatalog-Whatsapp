@@ -1958,8 +1958,8 @@ async fn idless_messages_persist_in_fifo_order_and_worker_replacement_preserves_
 
 #[tokio::test]
 async fn failed_deliveries_and_foreign_phone_pending_rows_surface_on_health() {
-    struct AlwaysFailTransport;
-    impl WhatsAppTransport for AlwaysFailTransport {
+    struct PermanentFailTransport;
+    impl WhatsAppTransport for PermanentFailTransport {
         fn send<'a>(
             &'a self,
             _reply: &'a OutboundReply,
@@ -1968,9 +1968,10 @@ async fn failed_deliveries_and_foreign_phone_pending_rows_surface_on_health() {
             Result<(), autocatalog_whatsapp::whatsapp::TransportError>,
         > {
             Box::pin(async move {
-                Err(autocatalog_whatsapp::whatsapp::TransportError::Network(
-                    "simulated meta outage".to_owned(),
-                ))
+                Err(autocatalog_whatsapp::whatsapp::TransportError::ApiStatus {
+                    status: 400,
+                    body: "invalid recipient".to_owned(),
+                })
             })
         }
     }
@@ -2005,11 +2006,11 @@ async fn failed_deliveries_and_foreign_phone_pending_rows_surface_on_health() {
     let dispatcher = WebhookDispatcher::new(
         Arc::clone(&bot),
         storage.clone(),
-        Arc::new(AlwaysFailTransport),
+        Arc::new(PermanentFailTransport),
         4,
     );
 
-    // Enqueue a message for new_phone_id whose primary + fallback delivery both fail -> status='failed'!
+    // Permanent 400 failure on both primary + fallback immediately finalizes row as 'failed' (no retry loop).
     assert!(
         dispatcher
             .enqueue_and_dispatch(
@@ -2074,4 +2075,187 @@ async fn failed_deliveries_and_foreign_phone_pending_rows_surface_on_health() {
     assert_eq!(h_json["status"], "degraded");
     assert_eq!(h_json["inbox"]["foreign_pending_messages"], 1);
     assert_eq!(h_json["inbox"]["failed_messages"], 1);
+}
+
+#[tokio::test]
+async fn transient_delivery_outage_retains_pending_payload_and_recovers_in_fifo_order() {
+    #[derive(Clone)]
+    struct FlakyMetaTransport {
+        outage_active: Arc<std::sync::atomic::AtomicBool>,
+        delivered: Arc<std::sync::Mutex<Vec<OutboundReply>>>,
+    }
+    impl WhatsAppTransport for FlakyMetaTransport {
+        fn send<'a>(
+            &'a self,
+            reply: &'a OutboundReply,
+        ) -> autocatalog_whatsapp::whatsapp::BoxFuture<
+            'a,
+            Result<(), autocatalog_whatsapp::whatsapp::TransportError>,
+        > {
+            Box::pin(async move {
+                if self.outage_active.load(Ordering::SeqCst) {
+                    return Err(autocatalog_whatsapp::whatsapp::TransportError::ApiStatus {
+                        status: 503,
+                        body: "meta outage".to_owned(),
+                    });
+                }
+                self.delivered
+                    .lock()
+                    .expect("delivered lock")
+                    .push(reply.clone());
+                Ok(())
+            })
+        }
+    }
+
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let bot = Arc::new(BotEngine::new(
+        Arc::new(CatalogStore::bundled(300)),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(60),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let outage = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let transport = Arc::new(FlakyMetaTransport {
+        outage_active: Arc::clone(&outage),
+        delivered: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport.clone(), 4)
+        .with_recovery_retry_base(Duration::from_millis(25))
+        .with_max_delivery_attempts(4);
+
+    // 1. Send "tamil" during a transient Meta 503 outage -> primary + fallback both fail ->
+    //    row MUST stay pending in SQLite with payload intact and sender halted!
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.outage.1".to_owned()),
+                "phone_outage",
+                "919777888999".to_owned(),
+                "tamil".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert_eq!(dispatcher.halted_sender_count(), 1);
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 1);
+    assert_eq!(storage.count_failed_messages().await.unwrap(), 0);
+
+    // 2. End outage -> automatic durable retry delivers "tamil" without losing it!
+    outage.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if dispatcher.halted_sender_count() == 0
+            && storage.count_pending_messages().await.unwrap() == 0
+            && transport.delivered.lock().expect("d").len() == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(dispatcher.halted_sender_count(), 0);
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+    assert_eq!(storage.count_failed_messages().await.unwrap(), 0);
+    let replies = transport.delivered.lock().expect("d").clone();
+    assert_eq!(replies.len(), 1);
+    assert!(matches!(
+        &replies[0],
+        OutboundReply::Text { body, .. } if body.contains("தமிழுக்கு")
+    ));
+
+    dispatcher.shutdown_recovery();
+}
+
+#[tokio::test]
+async fn durable_inbox_enforces_per_sender_and_global_backpressure_and_truncates_stored_body() {
+    let storage = StateStore::open(":memory:")
+        .expect("sqlite")
+        .with_inbox_limits(3, 2);
+
+    // Oversized message body (>256 chars) is clamped before durable SQLite insertion.
+    let huge_body = "x".repeat(5_000);
+    assert!(
+        storage
+            .enqueue_webhook_message("wamid.cap.1", "phone_cap", "sender_a", &huge_body, 86_400)
+            .await
+            .unwrap()
+    );
+    let pending_a = storage
+        .load_pending_messages_for_sender("phone_cap", "sender_a")
+        .await
+        .unwrap();
+    assert_eq!(pending_a[0].text.chars().count(), 256);
+
+    assert!(
+        storage
+            .enqueue_webhook_message("wamid.cap.2", "phone_cap", "sender_a", "hi", 86_400)
+            .await
+            .unwrap()
+    );
+
+    // 3rd pending message for sender_a hits per-sender cap (2), while duplicate retry still returns Ok(false)!
+    assert!(matches!(
+        storage
+            .enqueue_webhook_message("wamid.cap.3", "phone_cap", "sender_a", "hi", 86_400)
+            .await,
+        Err(autocatalog_whatsapp::storage::StorageError::SenderInboxFull(2))
+    ));
+    assert!(
+        !storage
+            .enqueue_webhook_message("wamid.cap.1", "phone_cap", "sender_a", "hi", 86_400)
+            .await
+            .unwrap(),
+        "duplicate retries must still deduplicate cleanly even when sender inbox is full"
+    );
+
+    // Distinct sender_b can still enqueue 1 message up to global cap (3), then 4th hits global InboxFull(3).
+    assert!(
+        storage
+            .enqueue_webhook_message("wamid.cap.4", "phone_cap", "sender_b", "hi", 86_400)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        storage
+            .enqueue_webhook_message("wamid.cap.5", "phone_cap", "sender_c", "hi", 86_400)
+            .await,
+        Err(autocatalog_whatsapp::storage::StorageError::InboxFull(3))
+    ));
+
+    // Verify chunked background recovery recovers all 3 pending rows cleanly.
+    let bot = Arc::new(BotEngine::new(
+        Arc::new(CatalogStore::bundled(300)),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(120),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let transport = Arc::new(MemoryTransport::new());
+    let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport.clone(), 4);
+    assert_eq!(
+        dispatcher
+            .start_background_recovery("phone_cap")
+            .await
+            .unwrap(),
+        3
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !dispatcher.is_startup_replaying()
+            && storage.count_pending_messages().await.unwrap() == 0
+            && transport.snapshot().len() == 3
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(!dispatcher.is_startup_replaying());
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+    assert_eq!(transport.take_replies().len(), 3);
 }

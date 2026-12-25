@@ -70,13 +70,13 @@ async fn main() {
         }
     };
 
-    // Start pending-message recovery only AFTER binding succeeds and ONLY on live MetaCloud transport
-    // so dry-run/simulator runs never consume or clear pending live messages without delivery.
+    // Validate unowned legacy rows fail-closed, then start bounded chunked recovery in the
+    // background so HTTP /health is immediately responsive even with a large backlog.
     if transport_kind == autocatalog_whatsapp::whatsapp::TransportKind::MetaCloud {
-        if let Err(err) = dispatcher.resume_pending(&owner_phone_id).await {
+        if let Err(err) = dispatcher.start_background_recovery(&owner_phone_id).await {
             tracing::error!(
                 error = %err,
-                "Failed to recover pending webhook messages from SQLite; refusing to start"
+                "Failed to initialize startup webhook inbox recovery from SQLite; refusing to start"
             );
             std::process::exit(1);
         }

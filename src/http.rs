@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use tower_http::trace::TraceLayer;
 
-use crate::bot::{BotEngine, DispatchContext};
+use crate::bot::{BotEngine, DeliveryDisposition, DispatchContext};
 use crate::catalog::{CatalogHealth, CatalogStore, Product, parse_catalog_csv};
 use crate::config::{Config, RunMode};
 use crate::i18n::Lang;
@@ -44,6 +44,19 @@ const COMPLETION_RETRY_BACKOFFS_MS: [u64; 3] = [50, 150, 300];
 const DEFAULT_RECOVERY_RETRY_BASE: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_TRACKED_RECOVERY_TIMESTAMPS: usize = 1_024;
+const DEFAULT_MAX_DELIVERY_ATTEMPTS: u32 = 5;
+const STARTUP_REPLAY_CHUNK_SIZE: usize = 128;
+
+#[derive(Debug, Clone)]
+enum HaltedReason {
+    CompletionWrite {
+        blocked_msg_id: String,
+        delivery_failed: bool,
+    },
+    PendingReplay {
+        initial_delay: Duration,
+    },
+}
 
 #[derive(Debug, Clone)]
 struct QueuedMessage {
@@ -139,12 +152,15 @@ pub struct WebhookDispatcher {
     storage: StateStore,
     transport: Arc<dyn WhatsAppTransport>,
     semaphore: Arc<Semaphore>,
-    sender_queues: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedMessage>>>>,
+    sender_queues: Arc<StdMutex<HashMap<String, mpsc::Sender<QueuedMessage>>>>,
     sender_intake_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     halted_senders: Arc<StdMutex<HashSet<String>>>,
     last_recovered_sends: Arc<StdMutex<RecoveryTimestampStore>>,
     recovery_notify: Arc<Notify>,
     recovery_retry_base: Duration,
+    max_delivery_attempts: u32,
+    channel_capacity: usize,
+    startup_replaying: Arc<AtomicBool>,
     instance_nonce: Arc<str>,
     surrogate_seq: Arc<AtomicU64>,
     shutdown_tx: Arc<watch::Sender<bool>>,
@@ -164,6 +180,7 @@ impl WebhookDispatcher {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let instance_nonce: Arc<str> = format!("{}-{nanos}", std::process::id()).into();
+        let channel_capacity = storage.max_pending_per_sender().saturating_add(4).max(8);
         Self {
             bot,
             storage,
@@ -177,6 +194,9 @@ impl WebhookDispatcher {
             ))),
             recovery_notify: Arc::new(Notify::new()),
             recovery_retry_base: DEFAULT_RECOVERY_RETRY_BASE,
+            max_delivery_attempts: DEFAULT_MAX_DELIVERY_ATTEMPTS,
+            channel_capacity,
+            startup_replaying: Arc::new(AtomicBool::new(false)),
             instance_nonce,
             surrogate_seq: Arc::new(AtomicU64::new(1)),
             shutdown_tx: Arc::new(shutdown_tx),
@@ -189,6 +209,17 @@ impl WebhookDispatcher {
     pub fn with_recovery_retry_base(mut self, base: Duration) -> Self {
         self.recovery_retry_base = base.max(Duration::from_millis(5));
         self
+    }
+
+    /// Override max durable delivery attempts for transient transport failures (used in tests).
+    pub fn with_max_delivery_attempts(mut self, attempts: u32) -> Self {
+        self.max_delivery_attempts = attempts.max(1);
+        self
+    }
+
+    /// True while background chunked startup inbox recovery is actively loading pre-existing rows.
+    pub fn is_startup_replaying(&self) -> bool {
+        self.startup_replaying.load(Ordering::SeqCst)
     }
 
     /// Number of senders currently awaiting self-healing after a transient SQLite completion failure.
@@ -364,16 +395,51 @@ impl WebhookDispatcher {
             return;
         }
 
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
-
-        if let Some(tx) = queues.get(&sender)
-            && tx.send(item.clone()).is_ok()
-        {
-            return;
+        if let Some(tx) = queues.get(&sender).cloned() {
+            match tx.try_send(item.clone()) {
+                Ok(()) => {
+                    self.in_flight.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Row is already durably pending in SQLite: halt this sender and schedule
+                    // bounded FIFO replay once in-flight items drain so memory never grows unbounded.
+                    let newly_halted = {
+                        let mut halted = self
+                            .halted_senders
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        halted.insert(sender.clone())
+                    };
+                    drop(queues);
+                    if newly_halted {
+                        let recovery_dispatcher = self.clone();
+                        let owner_phone_id = item.owner_phone_id;
+                        let halted_sender = sender;
+                        let delay = self.recovery_retry_base;
+                        tokio::spawn(async move {
+                            recovery_dispatcher
+                                .recover_halted_sender(
+                                    owner_phone_id,
+                                    halted_sender,
+                                    HaltedReason::PendingReplay {
+                                        initial_delay: delay,
+                                    },
+                                )
+                                .await;
+                        });
+                    }
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    // Worker exited cleanly; fall through to spawn a fresh bounded worker.
+                }
+            }
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<QueuedMessage>();
-        let _ = tx.send(item);
+        let (tx, mut rx) = mpsc::channel::<QueuedMessage>(self.channel_capacity);
+        let _ = tx.try_send(item);
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
         queues.insert(sender.clone(), tx);
         drop(queues);
 
@@ -441,8 +507,7 @@ impl WebhookDispatcher {
                     }
                 }
 
-                let mut completion_failed = false;
-                let mut delivery_failed = false;
+                let mut halt_reason: Option<HaltedReason> = None;
                 if let Ok(_permit) = Arc::clone(&dispatcher.semaphore).acquire_owned().await {
                     let outcome = dispatcher
                         .bot
@@ -455,22 +520,78 @@ impl WebhookDispatcher {
                             msg.context,
                         )
                         .await;
-                    delivery_failed = outcome.delivery_failed;
                     if msg.context == DispatchContext::Recovered {
                         dispatcher.record_recovered_send(&msg.sender, Instant::now(), recovery_gap);
                     }
-                    if !dispatcher
-                        .mark_finished_with_retries(&msg.message_id, delivery_failed)
-                        .await
-                    {
-                        completion_failed = true;
+                    match outcome.disposition {
+                        DeliveryDisposition::Delivered => {
+                            if !dispatcher
+                                .mark_finished_with_retries(&msg.message_id, false)
+                                .await
+                            {
+                                halt_reason = Some(HaltedReason::CompletionWrite {
+                                    blocked_msg_id: msg.message_id.clone(),
+                                    delivery_failed: false,
+                                });
+                            }
+                        }
+                        DeliveryDisposition::PermanentFailure => {
+                            if !dispatcher
+                                .mark_finished_with_retries(&msg.message_id, true)
+                                .await
+                            {
+                                halt_reason = Some(HaltedReason::CompletionWrite {
+                                    blocked_msg_id: msg.message_id.clone(),
+                                    delivery_failed: true,
+                                });
+                            }
+                        }
+                        DeliveryDisposition::RetryableFailure => {
+                            match dispatcher
+                                .record_retryable_failure_with_retries(
+                                    &msg.message_id,
+                                    dispatcher.max_delivery_attempts,
+                                )
+                                .await
+                            {
+                                Ok(Some(attempt_num)) => {
+                                    let shift = attempt_num.saturating_sub(1).min(4);
+                                    let delay = dispatcher
+                                        .recovery_retry_base
+                                        .saturating_mul(1u32 << shift)
+                                        .min(MAX_RECOVERY_RETRY_BACKOFF);
+                                    tracing::warn!(
+                                        message_id = %msg.message_id,
+                                        attempt = attempt_num,
+                                        max_attempts = dispatcher.max_delivery_attempts,
+                                        retry_ms = delay.as_millis() as u64,
+                                        "Transient delivery failure on reply and fallback; keeping row pending for durable FIFO retry"
+                                    );
+                                    halt_reason = Some(HaltedReason::PendingReplay {
+                                        initial_delay: delay,
+                                    });
+                                }
+                                Ok(None) => {
+                                    tracing::error!(
+                                        message_id = %msg.message_id,
+                                        max_attempts = dispatcher.max_delivery_attempts,
+                                        "Exhausted durable delivery retry attempts; finalized message as failed"
+                                    );
+                                }
+                                Err(()) => {
+                                    halt_reason = Some(HaltedReason::PendingReplay {
+                                        initial_delay: dispatcher.recovery_retry_base,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
 
-                if completion_failed {
+                if let Some(reason) = halt_reason {
                     // Mark sender halted, drop its in-memory queue under lock, and spawn an
-                    // ordered self-healing task that completes this row and replays deferred
-                    // SQLite pending rows automatically once storage recovers.
+                    // ordered self-healing task that replays deferred SQLite pending rows in
+                    // strict FIFO order once storage or outbound Meta delivery recovers.
                     let mut dropped = 1usize;
                     let newly_halted = {
                         let mut queues = dispatcher
@@ -493,15 +614,9 @@ impl WebhookDispatcher {
                         let recovery_dispatcher = dispatcher.clone();
                         let owner_phone_id = msg.owner_phone_id;
                         let halted_sender = sender.clone();
-                        let blocked_msg_id = msg.message_id;
                         tokio::spawn(async move {
                             recovery_dispatcher
-                                .recover_halted_sender(
-                                    owner_phone_id,
-                                    halted_sender,
-                                    blocked_msg_id,
-                                    delivery_failed,
-                                )
+                                .recover_halted_sender(owner_phone_id, halted_sender, reason)
                                 .await;
                         });
                     }
@@ -513,33 +628,124 @@ impl WebhookDispatcher {
         });
     }
 
+    async fn dispatch_recovered_awaiting_capacity(
+        &self,
+        message_id: String,
+        owner_phone_id: String,
+        sender: String,
+        text: String,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let item = QueuedMessage {
+            message_id,
+            owner_phone_id,
+            sender: sender.clone(),
+            text,
+            context: DispatchContext::Recovered,
+        };
+
+        loop {
+            if *shutdown_rx.borrow() {
+                return false;
+            }
+
+            let maybe_full_tx = {
+                let queues = self
+                    .sender_queues
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let is_halted = self
+                    .halted_senders
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&sender);
+                if is_halted {
+                    return true;
+                }
+                if let Some(tx) = queues.get(&sender) {
+                    match tx.try_send(item.clone()) {
+                        Ok(()) => {
+                            self.in_flight.fetch_add(1, Ordering::SeqCst);
+                            return true;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => Some(tx.clone()),
+                        Err(mpsc::error::TrySendError::Closed(_)) => None,
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(tx) = maybe_full_tx {
+                let ready = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(shutdown_rx) => return false,
+                    res = tx.reserve() => res,
+                };
+                // Drop the permit and re-check under sender_queues lock on the next iteration
+                // so a worker exiting while empty can never race with permit.send().
+                drop(ready);
+                continue;
+            }
+
+            self.dispatch_with_context(
+                item.message_id,
+                item.owner_phone_id,
+                item.sender,
+                item.text,
+                DispatchContext::Recovered,
+            );
+            return true;
+        }
+    }
+
     async fn recover_halted_sender(
         &self,
         owner_phone_id: String,
         sender: String,
-        blocked_msg_id: String,
-        blocked_delivery_failed: bool,
+        reason: HaltedReason,
     ) {
-        let mut backoff = self.recovery_retry_base;
-        let mut completion_persisted = false;
         let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let (mut backoff, mut completion_persisted, blocked_completion, wake_on_notify) =
+            match reason {
+                HaltedReason::CompletionWrite {
+                    blocked_msg_id,
+                    delivery_failed,
+                } => (
+                    self.recovery_retry_base,
+                    false,
+                    Some((blocked_msg_id, delivery_failed)),
+                    true,
+                ),
+                HaltedReason::PendingReplay { initial_delay } => (initial_delay, true, None, false),
+            };
 
         loop {
-            tokio::select! {
-                biased;
-                _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                _ = tokio::time::sleep(backoff) => {}
-                _ = self.recovery_notify.notified() => {}
+            if wake_on_notify {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = self.recovery_notify.notified() => {}
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
             }
 
             if *shutdown_rx.borrow() {
                 return;
             }
 
-            if !completion_persisted {
+            if !completion_persisted
+                && let Some((ref blocked_msg_id, blocked_delivery_failed)) = blocked_completion
+            {
                 match self
                     .storage
-                    .mark_message_finished(&blocked_msg_id, blocked_delivery_failed)
+                    .mark_message_finished(blocked_msg_id, blocked_delivery_failed)
                     .await
                 {
                     Ok(()) => {
@@ -557,6 +763,17 @@ impl WebhookDispatcher {
                         continue;
                     }
                 }
+            }
+
+            // Never replay pending SQLite rows while an earlier worker for this sender is still
+            // actively draining its bounded channel (prevents duplicate dispatch on channel-full halts).
+            if self
+                .sender_queues
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&sender)
+            {
+                continue;
             }
 
             let sender_lock = self.get_sender_intake_lock(&sender);
@@ -624,6 +841,35 @@ impl WebhookDispatcher {
         }
     }
 
+    async fn record_retryable_failure_with_retries(
+        &self,
+        message_id: &str,
+        max_attempts: u32,
+    ) -> Result<Option<u32>, ()> {
+        for (idx, delay_ms) in COMPLETION_RETRY_BACKOFFS_MS.iter().enumerate() {
+            match self
+                .storage
+                .record_retryable_failure(message_id, max_attempts)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    tracing::error!(
+                        message_id = %message_id,
+                        attempt = idx + 1,
+                        error = %err,
+                        "Failed to record retryable delivery failure attempt in SQLite"
+                    );
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                }
+            }
+        }
+        self.storage
+            .record_retryable_failure(message_id, max_attempts)
+            .await
+            .map_err(|_| ())
+    }
+
     async fn mark_finished_with_retries(&self, message_id: &str, delivery_failed: bool) -> bool {
         for (idx, delay_ms) in COMPLETION_RETRY_BACKOFFS_MS.iter().enumerate() {
             match self
@@ -656,30 +902,86 @@ impl WebhookDispatcher {
         }
     }
 
-    /// Resume unfinished (`status = 'pending'`) messages owned by `phone_id` in SQLite.
-    /// Returns an error if SQLite cannot be read so startup fails fast instead of losing state.
+    /// Resume unfinished (`status = 'pending'`) messages owned by `phone_id` in bounded SQLite
+    /// chunks so memory remains strictly capped even when replaying a large pre-existing backlog.
     pub async fn resume_pending(
         &self,
         phone_id: &str,
     ) -> Result<usize, crate::storage::StorageError> {
-        let pending = self.storage.load_pending_messages(phone_id).await?;
-        let count = pending.len();
-        if count > 0 {
-            tracing::info!(
-                pending_count = count,
-                "Resuming unfinished webhook messages from SQLite"
-            );
+        self.storage
+            .check_unowned_pending_messages(phone_id)
+            .await?;
+        self.resume_pending_chunked(phone_id).await
+    }
+
+    /// Validate unowned legacy rows fail-closed, then kick off bounded chunked startup replay in
+    /// the background so HTTP `/health` serves immediately without loading the full backlog upfront.
+    pub async fn start_background_recovery(
+        &self,
+        phone_id: &str,
+    ) -> Result<usize, crate::storage::StorageError> {
+        self.storage
+            .check_unowned_pending_messages(phone_id)
+            .await?;
+        let initial_pending = self.storage.count_owned_pending_messages(phone_id).await?;
+        if initial_pending == 0 {
+            return Ok(0);
         }
-        for msg in pending {
-            self.dispatch_with_context(
-                msg.message_id,
-                phone_id.to_owned(),
-                msg.sender,
-                msg.text,
-                DispatchContext::Recovered,
-            );
+
+        tracing::info!(
+            pending_count = initial_pending,
+            chunk_size = STARTUP_REPLAY_CHUNK_SIZE,
+            "Starting bounded background startup recovery for pending SQLite webhook messages"
+        );
+        self.startup_replaying.store(true, Ordering::SeqCst);
+        let dispatcher = self.clone();
+        let owner = phone_id.to_owned();
+        tokio::spawn(async move {
+            if let Err(err) = dispatcher.resume_pending_chunked(&owner).await {
+                tracing::error!(error = %err, "Background startup inbox recovery encountered SQLite error");
+            }
+            dispatcher.startup_replaying.store(false, Ordering::SeqCst);
+        });
+        Ok(initial_pending)
+    }
+
+    async fn resume_pending_chunked(
+        &self,
+        phone_id: &str,
+    ) -> Result<usize, crate::storage::StorageError> {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut after_rowid = 0i64;
+        let mut total_resumed = 0usize;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let chunk = self
+                .storage
+                .load_pending_messages_chunk(phone_id, after_rowid, STARTUP_REPLAY_CHUNK_SIZE)
+                .await?;
+            if chunk.is_empty() {
+                break;
+            }
+            for (rowid, msg) in chunk {
+                after_rowid = rowid;
+                if !self
+                    .dispatch_recovered_awaiting_capacity(
+                        msg.message_id,
+                        phone_id.to_owned(),
+                        msg.sender,
+                        msg.text,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                {
+                    return Ok(total_resumed);
+                }
+                total_resumed += 1;
+            }
         }
-        Ok(count)
+        Ok(total_resumed)
     }
 
     /// Wait until all tracked webhook workers complete, or until `timeout` elapses.
@@ -836,6 +1138,7 @@ pub fn sign_webhook_body(secret: &str, raw_body: &[u8]) -> String {
 
 #[derive(Serialize)]
 struct WebhookInboxHealth {
+    replaying: bool,
     halted_senders: usize,
     pending_messages: Option<usize>,
     foreign_pending_messages: Option<usize>,
@@ -893,6 +1196,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             catalog_mode: state.bot.default_reply_mode().as_str(),
             uptime_secs: state.started_at.elapsed().as_secs(),
             inbox: WebhookInboxHealth {
+                replaying: state.dispatcher.is_startup_replaying(),
                 halted_senders,
                 pending_messages,
                 foreign_pending_messages,
@@ -950,6 +1254,7 @@ async fn verify_webhook_handler(
 
     if mode_ok && token_ok {
         tracing::info!("Meta webhook verified");
+        state.webhook_auth_fail_limiter.record_verified(&client_ip);
         let mut resp = (StatusCode::OK, challenge).into_response();
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -1141,6 +1446,18 @@ async fn receive_webhook_handler(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
 
+    // Fence live intake briefly while chunked startup recovery loads pre-existing pending rows
+    // so new messages cannot overtake crash-recovery rows in per-sender FIFO order.
+    if state.dispatcher.is_startup_replaying() {
+        tracing::warn!(
+            "Deferring POST /webhook with 503 while background startup inbox recovery is active"
+        );
+        let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return resp;
+    }
+
     let payload: WebhookPayload = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(err) => {
@@ -1194,6 +1511,19 @@ async fn receive_webhook_handler(
                     message_id = msg_id_for_log.as_deref().unwrap_or(""),
                     "Skipping duplicate retried message"
                 );
+            }
+            Err(
+                err @ (crate::storage::StorageError::InboxFull(_)
+                | crate::storage::StorageError::SenderInboxFull(_)),
+            ) => {
+                tracing::warn!(
+                    error = %err,
+                    "Webhook inbox backpressure limit reached; asking Meta to retry"
+                );
+                let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+                return resp;
             }
             Err(err) => {
                 tracing::error!(

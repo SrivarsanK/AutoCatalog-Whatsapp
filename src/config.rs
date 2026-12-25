@@ -78,6 +78,8 @@ pub struct Config {
     pub trust_proxy_headers: bool,
     pub client_ip_header: Option<String>,
     pub max_webhook_concurrency: usize,
+    pub max_pending_inbox_messages: usize,
+    pub max_pending_per_sender: usize,
 }
 
 impl Config {
@@ -194,6 +196,10 @@ impl Config {
         };
         let max_webhook_concurrency =
             parse_usize(&get_trimmed, "MAX_WEBHOOK_CONCURRENCY", 32)?.clamp(1, 256);
+        let max_pending_inbox_messages =
+            parse_usize(&get_trimmed, "MAX_PENDING_INBOX_MESSAGES", 1_000)?.clamp(1, 50_000);
+        let max_pending_per_sender = parse_usize(&get_trimmed, "MAX_PENDING_PER_SENDER", 32)?
+            .clamp(1, max_pending_inbox_messages);
 
         let meta_api_base = get_trimmed("META_API_BASE")
             .unwrap_or_else(|| "https://graph.facebook.com".to_owned())
@@ -245,6 +251,8 @@ impl Config {
             trust_proxy_headers,
             client_ip_header,
             max_webhook_concurrency,
+            max_pending_inbox_messages,
+            max_pending_per_sender,
         })
     }
 
