@@ -63,15 +63,24 @@ pub struct GroundedAiReply {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct VerifiedProductSummary {
+    pub sku: String,
+    pub name: String,
+    pub formatted_price: Option<String>,
+    pub stock: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AiTestOutcome {
     pub ok: bool,
     pub model: String,
     pub latency_ms: u64,
     pub reply_preview: Option<String>,
     pub recommended_skus: Vec<String>,
+    pub verified_products: Vec<VerifiedProductSummary>,
     pub dropped_ungrounded_skus: Vec<String>,
-    pub grounded_verified: bool,
-    pub price_check_rewritten: bool,
+    pub skus_verified: bool,
+    pub prose_guard_rewritten: bool,
     pub detected_language: Option<String>,
     pub error: Option<String>,
 }
@@ -360,33 +369,36 @@ pub fn verify_grounded_response(
 
     let cleaned_reply = sanitize_reply_text(&raw.reply_message);
 
-    // Check every currency figure mentioned in the AI intro text against real product prices
-    // and numeric budget values explicitly mentioned in the customer's query.
-    let mut allowed_numbers = extract_plain_numbers(customer_query);
-    for p in &verified_products {
-        if let Some(price) = p.price {
-            allowed_numbers.push(price);
-        }
-    }
-    if verified_products.is_empty() {
-        // When no items are recommended, allow real catalog prices only if mentioned.
-        for p in catalog {
-            if let Some(price) = p.price {
-                allowed_numbers.push(price);
-            }
-        }
-    }
+    // 1. Validate EVERY currency mention in model prose strictly against real verified product
+    //    prices/currencies (or an explicitly phrased budget reference matching the customer's query).
+    let query_budget_numbers = extract_query_budget_numbers(customer_query);
+    let mentioned_prices = extract_currency_mentions(&cleaned_reply);
+    let has_ungrounded_price = has_unverified_price_claim(
+        &cleaned_reply,
+        &mentioned_prices,
+        &verified_products,
+        &query_budget_numbers,
+    );
 
-    let mentioned_prices = extract_currency_amounts(&cleaned_reply);
-    let has_ungrounded_price = mentioned_prices.iter().any(|&mentioned| {
-        !allowed_numbers
+    // 2. Independently inspect reply prose for ANY SKU-like identifiers (even when
+    //    `dropped_ungrounded_skus` is empty!) so the model cannot slip invented SKUs into prose.
+    let allowed_skus: HashSet<String> = if verified_products.is_empty() {
+        catalog
             .iter()
-            .any(|&allowed| (mentioned - allowed).abs() < 0.01)
-    });
-
-    // Also reject any SKU token mentioned in free text that looks like a fake SKU not in catalog.
-    let has_ungrounded_sku_text = !dropped_ungrounded_skus.is_empty()
-        && text_mentions_any(&cleaned_reply, &dropped_ungrounded_skus);
+            .map(|p| p.sku.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        verified_products
+            .iter()
+            .map(|p| p.sku.trim().to_ascii_lowercase())
+            .collect()
+    };
+    let has_ungrounded_sku_text = (!dropped_ungrounded_skus.is_empty()
+        && text_mentions_any(&cleaned_reply, &dropped_ungrounded_skus))
+        || extract_sku_like_tokens(&cleaned_reply)
+            .into_iter()
+            .any(|tok| !allowed_skus.contains(&tok.to_ascii_lowercase()));
 
     let (intro_message, price_check_rewritten) =
         if cleaned_reply.is_empty() || has_ungrounded_price || has_ungrounded_sku_text {
@@ -457,15 +469,60 @@ fn text_mentions_any(text: &str, needles: &[String]) -> bool {
         .any(|n| lower.contains(&n.to_ascii_lowercase()))
 }
 
-fn extract_plain_numbers(text: &str) -> Vec<f64> {
+#[derive(Debug, Clone, PartialEq)]
+struct CurrencyMention {
+    amount: f64,
+    currency: String,
+    start_char: usize,
+    end_char: usize,
+}
+
+fn normalize_currency_code(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" | "INR" | "RS" | "RS." | "₹" | "RUPEE" | "RUPEES" | "/-" => "INR".to_owned(),
+        "$" | "USD" => "USD".to_owned(),
+        "€" | "EUR" => "EUR".to_owned(),
+        "£" | "GBP" => "GBP".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Extract numeric budget bounds explicitly stated in the customer's query
+/// (e.g. `under 500`, `<= 500`, `500 ke andar`, `400 kulla`, `budget 1000`).
+fn extract_query_budget_numbers(query: &str) -> Vec<f64> {
+    let lower = query.to_ascii_lowercase();
+    let has_budget_cue = [
+        "under",
+        "below",
+        "within",
+        "budget",
+        "max",
+        "upto",
+        "up to",
+        "less than",
+        "<",
+        "<=",
+        "ke andar",
+        "se kam",
+        "tak",
+        "kulla",
+        "ullae",
+        "kam",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
+    if !has_budget_cue {
+        return Vec::new();
+    }
     let mut nums = Vec::new();
     let mut buf = String::new();
-    for ch in text.chars() {
+    for ch in query.chars() {
         if ch.is_ascii_digit() || (ch == '.' && !buf.is_empty() && !buf.contains('.')) {
             buf.push(ch);
         } else if !buf.is_empty() {
             if let Ok(val) = buf.parse::<f64>()
                 && val.is_finite()
+                && val > 0.0
             {
                 nums.push(val);
             }
@@ -475,25 +532,199 @@ fn extract_plain_numbers(text: &str) -> Vec<f64> {
     if !buf.is_empty()
         && let Ok(val) = buf.parse::<f64>()
         && val.is_finite()
+        && val > 0.0
     {
         nums.push(val);
     }
     nums
 }
 
-/// Extract numeric amounts tagged by currency prefixes (`₹`, `Rs`, `Rs.`, `INR`, `$`, `€`, `£`)
-/// or Indian suffixes (`/-`, `rupees`, `rupee`, `rs`, `inr`).
-fn extract_currency_amounts(text: &str) -> Vec<f64> {
+/// Extract SKU-like identifiers from free-form model prose independently of `recommended_skus`
+/// (catches patterns like `SKU-FAKE-999`, `SKU999`, `ITEM-42`, `PROD-10`).
+fn extract_sku_like_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        let tok = raw_tok.trim_matches(|c| c == '-' || c == '_');
+        if tok.len() < 4 {
+            continue;
+        }
+        let upper = tok.to_ascii_uppercase();
+        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
+        if !has_digit {
+            continue;
+        }
+        if upper.starts_with("SKU") {
+            out.push(tok.to_owned());
+            continue;
+        }
+        if let Some((prefix, suffix)) = tok.split_once('-')
+            && (2..=8).contains(&prefix.len())
+            && prefix.chars().all(|c| c.is_ascii_alphabetic())
+            && suffix.chars().any(|c| c.is_ascii_digit())
+            && !matches!(
+                prefix.to_ascii_lowercase().as_str(),
+                "under" | "below" | "only" | "rs" | "inr"
+            )
+        {
+            out.push(tok.to_owned());
+        }
+    }
+    out
+}
+
+/// Verify every currency mention in model prose:
+/// - Explicitly phrased budget statements (e.g. `under ₹500`, `₹500 ke andar`) matching a
+///   customer budget number and NOT phrased as a product price (`for ₹500`, `only ₹500`) are allowed.
+/// - Product-price claims MUST match the exact price AND currency of the referenced product
+///   (and when multiple products are recommended, any product named in the same clause must match
+///   that product's exact price, preventing swapped-price attribution!).
+fn has_unverified_price_claim(
+    reply: &str,
+    mentions: &[CurrencyMention],
+    verified_products: &[Product],
+    query_budget_numbers: &[f64],
+) -> bool {
+    if mentions.is_empty() {
+        return false;
+    }
+
+    let chars: Vec<char> = reply.chars().collect();
+    let lower_reply = reply.to_ascii_lowercase();
+
+    for m in mentions {
+        let before_start = m.start_char.saturating_sub(24);
+        let after_end = (m.end_char + 24).min(chars.len());
+        let before: String = chars[before_start..m.start_char]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let after: String = chars[m.end_char..after_end]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        let is_price_attribution_cue = [
+            "for ", "at ", "only ", "just ", "costs ", "cost ", "priced ", "price ", "sirf ",
+            "mein", "each",
+        ]
+        .iter()
+        .any(|cue| before.ends_with(cue) || before.contains(cue));
+
+        let is_budget_phrase = !is_price_attribution_cue
+            && ([
+                "under",
+                "below",
+                "within",
+                "budget",
+                "upto",
+                "up to",
+                "max",
+                "less than",
+                "<=",
+                "<",
+            ]
+            .iter()
+            .any(|cue| before.contains(cue))
+                || ["ke andar", "se kam", "kulla", "tak", "or less", "budget"]
+                    .iter()
+                    .any(|cue| after.contains(cue)));
+
+        if is_budget_phrase
+            && query_budget_numbers
+                .iter()
+                .any(|&b| (m.amount - b).abs() < 0.01)
+        {
+            continue;
+        }
+
+        // Not a verified budget phrase -> must match a verified recommended product's exact price & currency.
+        if verified_products.is_empty() {
+            return true;
+        }
+
+        // Check whether the clause preceding this price references a specific recommended product.
+        let clause_start = m.start_char.saturating_sub(72);
+        let clause_before: String = chars[clause_start..m.start_char]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let referenced: Vec<&Product> = verified_products
+            .iter()
+            .filter(|p| {
+                (!p.sku.is_empty() && clause_before.contains(&p.sku.to_ascii_lowercase()))
+                    || (!p.name.is_empty() && clause_before.contains(&p.name.to_ascii_lowercase()))
+            })
+            .collect();
+
+        let targets: &[&Product] = if !referenced.is_empty() {
+            &referenced
+        } else if verified_products.len() == 1 {
+            // Single recommended product: price claim must match it exactly.
+            &[]
+        } else {
+            &[]
+        };
+
+        let matched = if !targets.is_empty() {
+            // Find the product mentioned closest to the price claim in `clause_before`.
+            let nearest = targets.iter().max_by_key(|p| {
+                let sku_pos = (!p.sku.is_empty())
+                    .then(|| clause_before.rfind(&p.sku.to_ascii_lowercase()))
+                    .flatten();
+                let name_pos = (!p.name.is_empty())
+                    .then(|| clause_before.rfind(&p.name.to_ascii_lowercase()))
+                    .flatten();
+                sku_pos.max(name_pos).unwrap_or(0)
+            });
+            nearest.is_some_and(|p| product_matches_mention(p, m))
+        } else if verified_products.len() == 1 {
+            product_matches_mention(&verified_products[0], m)
+        } else if lower_reply.contains("₹")
+            || lower_reply.contains("rs")
+            || lower_reply.contains("inr")
+            || lower_reply.contains("$")
+        {
+            // Multiple recommended products without specific product attribution in the clause:
+            // reject ambiguous unattributed price claims unless strictly tied to a single unique price.
+            verified_products
+                .iter()
+                .any(|p| product_matches_mention(p, m))
+                && verified_products
+                    .iter()
+                    .filter(|p| p.price.is_some())
+                    .all(|p| product_matches_mention(p, m))
+        } else {
+            false
+        };
+
+        if !matched {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn product_matches_mention(product: &Product, mention: &CurrencyMention) -> bool {
+    let Some(real_price) = product.price else {
+        return false;
+    };
+    let prod_currency = normalize_currency_code(&product.currency);
+    (real_price - mention.amount).abs() < 0.01 && prod_currency == mention.currency
+}
+
+/// Extract currency mentions with normalized currency codes and character spans.
+fn extract_currency_mentions(text: &str) -> Vec<CurrencyMention> {
     let mut out = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     let mut i = 0;
 
     while i < len {
-        let mut num_start: Option<usize> = None;
+        let mut num_start: Option<(usize, String, usize)> = None;
 
         if matches!(chars[i], '₹' | '$' | '€' | '£') {
-            num_start = Some(i + 1);
+            num_start = Some((i + 1, normalize_currency_code(&chars[i].to_string()), i));
         } else if i + 2 <= len {
             let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
             if prev_ok {
@@ -504,21 +735,29 @@ fn extract_currency_amounts(text: &str) -> Vec<f64> {
                         j += 1;
                     }
                     if j < len && (chars[j].is_whitespace() || chars[j].is_ascii_digit()) {
-                        num_start = Some(j);
+                        num_start = Some((j, "INR".to_owned(), i));
                     }
                 } else if i + 3 <= len {
                     let three: String = chars[i..i + 3].iter().collect();
                     if three.eq_ignore_ascii_case("inr") {
                         let j = i + 3;
                         if j < len && (chars[j].is_whitespace() || chars[j].is_ascii_digit()) {
-                            num_start = Some(j);
+                            num_start = Some((j, "INR".to_owned(), i));
+                        }
+                    } else if three.eq_ignore_ascii_case("usd")
+                        || three.eq_ignore_ascii_case("eur")
+                        || three.eq_ignore_ascii_case("gbp")
+                    {
+                        let j = i + 3;
+                        if j < len && (chars[j].is_whitespace() || chars[j].is_ascii_digit()) {
+                            num_start = Some((j, three.to_ascii_uppercase(), i));
                         }
                     }
                 }
             }
         }
 
-        if let Some(mut j) = num_start {
+        if let Some((mut j, currency, start_char)) = num_start {
             while j < len && chars[j].is_whitespace() {
                 j += 1;
             }
@@ -534,7 +773,12 @@ fn extract_currency_amounts(text: &str) -> Vec<f64> {
                 && let Ok(val) = trimmed.parse::<f64>()
                 && val.is_finite()
             {
-                out.push(val);
+                out.push(CurrencyMention {
+                    amount: val,
+                    currency,
+                    start_char,
+                    end_char: j,
+                });
             }
             i = j;
             continue;
@@ -542,6 +786,7 @@ fn extract_currency_amounts(text: &str) -> Vec<f64> {
 
         // Check suffixed currency amounts such as `449/-`, `449 rupees`, `449 INR`, `449 rs`.
         if chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_alphanumeric()) {
+            let start_char = i;
             let mut j = i;
             let mut buf = String::new();
             while j < len && (chars[j].is_ascii_digit() || chars[j] == ',' || chars[j] == '.') {
@@ -559,15 +804,28 @@ fn extract_currency_amounts(text: &str) -> Vec<f64> {
                 .iter()
                 .take_while(|c| c.is_ascii_alphabetic())
                 .collect();
-            let has_suffix_currency = matches!(
-                suffix_word.to_ascii_lowercase().as_str(),
-                "rupee" | "rupees" | "rs" | "inr"
-            );
-            if (has_indian_slash || has_suffix_currency)
+            let suffix_lower = suffix_word.to_ascii_lowercase();
+            let suffix_currency = if has_indian_slash {
+                Some(("INR".to_owned(), j + 2))
+            } else if matches!(suffix_lower.as_str(), "rupee" | "rupees" | "rs" | "inr") {
+                Some(("INR".to_owned(), k + suffix_word.len()))
+            } else if matches!(suffix_lower.as_str(), "usd" | "eur" | "gbp") {
+                Some((suffix_word.to_ascii_uppercase(), k + suffix_word.len()))
+            } else {
+                None
+            };
+            if let Some((currency, end_char)) = suffix_currency
                 && let Ok(val) = buf.trim_end_matches('.').parse::<f64>()
                 && val.is_finite()
             {
-                out.push(val);
+                out.push(CurrencyMention {
+                    amount: val,
+                    currency,
+                    start_char,
+                    end_char,
+                });
+                i = end_char;
+                continue;
             }
             i = j;
             continue;
@@ -705,12 +963,66 @@ mod tests {
         assert!(!valid.price_check_rewritten);
         assert!(valid.intro_message.contains("₹500"));
         assert!(valid.intro_message.contains("₹449"));
+        // 3. Free-text invented SKU NOT in recommended_skus must still be caught & rewritten!
+        let sneaky_sku = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "Ask for SKU-FAKE-999 for fastest delivery!".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("en".to_owned()),
+            },
+            &catalog,
+            "cotton kurti",
+            Lang::En,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            80,
+        );
+        assert!(sneaky_sku.price_check_rewritten);
+        assert!(!sneaky_sku.intro_message.contains("SKU-FAKE-999"));
+
+        // 4. Query budget number (500) claimed as product price ("for ₹500" when real price is ₹449) -> rewritten!
+        let false_price_from_query = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "Buy SKU-101 for ₹500!".to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned()],
+                detected_language: Some("en".to_owned()),
+            },
+            &catalog,
+            "kurti under 500",
+            Lang::En,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            80,
+        );
+        assert!(false_price_from_query.price_check_rewritten);
+        assert!(!false_price_from_query.intro_message.contains("₹500"));
+
+        // 5. Swapped product prices across two real recommended items -> caught & rewritten!
+        let swapped = verify_grounded_response(
+            RawGeminiRecommendation {
+                reply_message: "Jaipur Cotton Kurti is ₹320 and Brass Pooja Diya Set is ₹449."
+                    .to_owned(),
+                recommended_skus: vec!["SKU-101".to_owned(), "SKU-112".to_owned()],
+                detected_language: Some("en".to_owned()),
+            },
+            &catalog,
+            "gifts under 500",
+            Lang::En,
+            4,
+            DEFAULT_GEMINI_MODEL,
+            80,
+        );
+        assert!(swapped.price_check_rewritten);
     }
 
     #[test]
     fn currency_amount_extractor_handles_indian_formats() {
-        let found =
-            extract_currency_amounts("Costs ₹449, Rs. 1,250, INR 320.50, $19, 99/- and 250 rupees");
+        let found: Vec<f64> = extract_currency_mentions(
+            "Costs ₹449, Rs. 1,250, INR 320.50, $19, 99/- and 250 rupees",
+        )
+        .into_iter()
+        .map(|m| m.amount)
+        .collect();
         assert_eq!(found, vec![449.0, 1250.0, 320.5, 19.0, 99.0, 250.0]);
     }
 }

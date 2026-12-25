@@ -32,6 +32,9 @@ pub enum DeliveryDisposition {
     RetryableFailure,
     /// Permanent transport error (e.g. Meta 4xx) that should not be retried indefinitely.
     PermanentFailure,
+    /// Live mode was paused or the active business `phone_id` changed while this accepted message
+    /// was queued; preserve its durable `pending` row untouched for future owner recovery.
+    DeferredForOwner,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +150,29 @@ impl BotEngine {
         catalog_override: Option<&[Product]>,
         context: DispatchContext,
     ) -> BotOutcome {
+        self.handle_message_for_owner(
+            None,
+            sender,
+            raw_text,
+            transport,
+            mode_override,
+            catalog_override,
+            context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_message_for_owner(
+        &self,
+        owner_phone_id: Option<&str>,
+        sender: &str,
+        raw_text: &str,
+        transport: &dyn WhatsAppTransport,
+        mode_override: Option<ReplyMode>,
+        catalog_override: Option<&[Product]>,
+        context: DispatchContext,
+    ) -> BotOutcome {
         let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode());
 
         // Recovered messages already awaited per-sender quota before acquiring a shared permit,
@@ -192,7 +218,7 @@ impl BotEngine {
                 self.notify_admin_if_live(context, "StorageError", &msg, transport)
                     .await;
                 let disposition = self
-                    .send_localized_error(sender, current_lang, transport)
+                    .send_localized_error(owner_phone_id, sender, current_lang, transport)
                     .await;
                 return BotOutcome {
                     language: current_lang,
@@ -213,7 +239,7 @@ impl BotEngine {
                 body: new_lang.lang_changed().to_owned(),
             };
             let (error, disposition) = self
-                .send_or_fallback(sender, new_lang, &reply, transport, context)
+                .send_or_fallback(owner_phone_id, sender, new_lang, &reply, transport, context)
                 .await;
             return BotOutcome {
                 language: new_lang,
@@ -238,7 +264,7 @@ impl BotEngine {
                 body: lang.welcome().to_owned(),
             };
             let (error, disposition) = self
-                .send_or_fallback(sender, lang, &reply, transport, context)
+                .send_or_fallback(owner_phone_id, sender, lang, &reply, transport, context)
                 .await;
             return BotOutcome {
                 language: lang,
@@ -277,7 +303,9 @@ impl BotEngine {
                         .await;
                     self.notify_admin_if_live(context, "HandlerError", &msg, transport)
                         .await;
-                    let disposition = self.send_localized_error(sender, lang, transport).await;
+                    let disposition = self
+                        .send_localized_error(owner_phone_id, sender, lang, transport)
+                        .await;
                     return BotOutcome {
                         language: lang,
                         reply_mode,
@@ -336,7 +364,14 @@ impl BotEngine {
                                 &reply_mode,
                             );
                             let (error, disposition) = self
-                                .send_batch_or_fallback(sender, lang, &replies, transport, context)
+                                .send_batch_or_fallback(
+                                    owner_phone_id,
+                                    sender,
+                                    lang,
+                                    &replies,
+                                    transport,
+                                    context,
+                                )
                                 .await;
                             return BotOutcome {
                                 language: lang,
@@ -364,7 +399,14 @@ impl BotEngine {
                                 ),
                             };
                             let (error, disposition) = self
-                                .send_or_fallback(sender, lang, &reply, transport, context)
+                                .send_or_fallback(
+                                    owner_phone_id,
+                                    sender,
+                                    lang,
+                                    &reply,
+                                    transport,
+                                    context,
+                                )
                                 .await;
                             return BotOutcome {
                                 language: lang,
@@ -401,7 +443,7 @@ impl BotEngine {
 
         let reply = build_catalog_reply(sender, &normalized, &results, lang, &reply_mode);
         let (error, disposition) = self
-            .send_or_fallback(sender, lang, &reply, transport, context)
+            .send_or_fallback(owner_phone_id, sender, lang, &reply, transport, context)
             .await;
 
         BotOutcome {
@@ -432,21 +474,35 @@ impl BotEngine {
 
     async fn send_or_fallback(
         &self,
+        owner_phone_id: Option<&str>,
         sender: &str,
         lang: Lang,
         reply: &OutboundReply,
         transport: &dyn WhatsAppTransport,
         context: DispatchContext,
     ) -> (Option<String>, DeliveryDisposition) {
-        if let Err(primary_err) = transport.send(reply).await {
+        let send_res = match owner_phone_id {
+            Some(pid) => transport.send_for_owner(pid, reply).await,
+            None => transport.send(reply).await,
+        };
+        if let Err(primary_err) = send_res {
+            if primary_err.is_deferred_ownership() {
+                return (
+                    Some(primary_err.to_string()),
+                    DeliveryDisposition::DeferredForOwner,
+                );
+            }
             let primary_retryable = primary_err.is_retryable();
             let msg = primary_err.to_string();
             tracing::error!(error = %msg, "Failed to send WhatsApp reply");
             self.notify_admin_if_live(context, "HandlerError", &msg, transport)
                 .await;
-            let fallback_disp = self.send_localized_error(sender, lang, transport).await;
+            let fallback_disp = self
+                .send_localized_error(owner_phone_id, sender, lang, transport)
+                .await;
             let disposition = match fallback_disp {
                 DeliveryDisposition::Delivered => DeliveryDisposition::Delivered,
+                DeliveryDisposition::DeferredForOwner => DeliveryDisposition::DeferredForOwner,
                 DeliveryDisposition::RetryableFailure => DeliveryDisposition::RetryableFailure,
                 DeliveryDisposition::PermanentFailure => {
                     if primary_retryable {
@@ -463,6 +519,7 @@ impl BotEngine {
 
     async fn send_batch_or_fallback(
         &self,
+        owner_phone_id: Option<&str>,
         sender: &str,
         lang: Lang,
         replies: &[OutboundReply],
@@ -471,7 +528,7 @@ impl BotEngine {
     ) -> (Option<String>, DeliveryDisposition) {
         for reply in replies {
             let (err, disp) = self
-                .send_or_fallback(sender, lang, reply, transport, context)
+                .send_or_fallback(owner_phone_id, sender, lang, reply, transport, context)
                 .await;
             if err.is_some() {
                 return (err, disp);
@@ -482,6 +539,7 @@ impl BotEngine {
 
     async fn send_localized_error(
         &self,
+        owner_phone_id: Option<&str>,
         sender: &str,
         lang: Lang,
         transport: &dyn WhatsAppTransport,
@@ -494,7 +552,14 @@ impl BotEngine {
                 MAX_META_TEXT_BODY_CHARS,
             ),
         };
-        if let Err(err) = transport.send(&fallback).await {
+        let send_res = match owner_phone_id {
+            Some(pid) => transport.send_for_owner(pid, &fallback).await,
+            None => transport.send(&fallback).await,
+        };
+        if let Err(err) = send_res {
+            if err.is_deferred_ownership() {
+                return DeliveryDisposition::DeferredForOwner;
+            }
             tracing::error!(error = %err, "Failed to deliver localized fallback error message");
             return if err.is_retryable() {
                 DeliveryDisposition::RetryableFailure

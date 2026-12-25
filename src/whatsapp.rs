@@ -174,6 +174,12 @@ impl OutboundReply {
 pub enum TransportError {
     #[error("WhatsApp transport is not configured (missing WA_TOKEN or PHONE_ID)")]
     NotConfigured,
+    #[error("live WhatsApp delivery is paused (switched to dry-run mode)")]
+    LiveDeliveryPaused,
+    #[error(
+        "active WhatsApp phone_id `{active}` does not match accepted message owner `{expected}`"
+    )]
+    OwnerMismatch { expected: String, active: String },
     #[error("WhatsApp HTTP request failed: {0}")]
     Network(String),
     #[error("Meta Graph API returned HTTP {status}: {body}")]
@@ -187,14 +193,29 @@ impl TransportError {
         match self {
             Self::Network(_) => true,
             Self::ApiStatus { status, .. } => *status == 429 || (500..=599).contains(status),
-            Self::NotConfigured => false,
+            Self::NotConfigured | Self::LiveDeliveryPaused | Self::OwnerMismatch { .. } => false,
         }
+    }
+
+    /// True when live delivery was paused or the active business phone_id changed while a
+    /// previously accepted message was queued, so the row must stay durably pending untouched.
+    pub fn is_deferred_ownership(&self) -> bool {
+        matches!(self, Self::LiveDeliveryPaused | Self::OwnerMismatch { .. })
     }
 }
 
 /// Async transport seam: production sends to Meta Cloud API, simulator & tests capture in memory.
 pub trait WhatsAppTransport: Send + Sync {
     fn send<'a>(&'a self, reply: &'a OutboundReply) -> BoxFuture<'a, Result<(), TransportError>>;
+
+    /// Deliver an outbound reply bound to the accepted webhook's owning `phone_id`.
+    fn send_for_owner<'a>(
+        &'a self,
+        _owner_phone_id: &'a str,
+        reply: &'a OutboundReply,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        self.send(reply)
+    }
 }
 
 pub struct MetaCloudTransport {
@@ -336,13 +357,24 @@ impl DynamicWhatsAppTransport {
         }
     }
 
-    async fn resolve_live_transport(&self) -> Option<Arc<MetaCloudTransport>> {
-        let snap = self.settings.whatsapp_snapshot();
-        if snap.effective_transport_kind() != TransportKind::MetaCloud {
-            return None;
+    async fn resolve_live_transport(
+        &self,
+        expected_owner_phone_id: Option<&str>,
+    ) -> Result<Arc<MetaCloudTransport>, TransportError> {
+        if self.settings.effective_transport_kind() != TransportKind::MetaCloud {
+            return Err(TransportError::LiveDeliveryPaused);
         }
-        let phone_id = snap.phone_id?;
-        let wa_token = snap.wa_token?;
+        let snap = self.settings.whatsapp_snapshot();
+        let phone_id = snap.phone_id.ok_or(TransportError::LiveDeliveryPaused)?;
+        if let Some(expected) = expected_owner_phone_id.filter(|s| !s.is_empty())
+            && expected != phone_id
+        {
+            return Err(TransportError::OwnerMismatch {
+                expected: expected.to_owned(),
+                active: phone_id,
+            });
+        }
+        let wa_token = snap.wa_token.ok_or(TransportError::LiveDeliveryPaused)?;
         let api_version = snap.meta_api_version;
         let token_fp = format!(
             "{}:{}",
@@ -357,7 +389,7 @@ impl DynamicWhatsAppTransport {
                 && entry.api_version == api_version
                 && entry.token_fingerprint == token_fp
             {
-                return Some(Arc::clone(&entry.transport));
+                return Ok(Arc::clone(&entry.transport));
             }
         }
 
@@ -375,18 +407,26 @@ impl DynamicWhatsAppTransport {
             token_fingerprint: token_fp,
             transport: Arc::clone(&transport),
         });
-        Some(transport)
+        Ok(transport)
     }
 }
 
 impl WhatsAppTransport for DynamicWhatsAppTransport {
     fn send<'a>(&'a self, reply: &'a OutboundReply) -> BoxFuture<'a, Result<(), TransportError>> {
         Box::pin(async move {
-            if let Some(live) = self.resolve_live_transport().await {
-                live.send(reply).await
-            } else {
-                DryRunTransport.send(reply).await
-            }
+            let live = self.resolve_live_transport(None).await?;
+            live.send(reply).await
+        })
+    }
+
+    fn send_for_owner<'a>(
+        &'a self,
+        owner_phone_id: &'a str,
+        reply: &'a OutboundReply,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move {
+            let live = self.resolve_live_transport(Some(owner_phone_id)).await?;
+            live.send(reply).await
         })
     }
 }
@@ -402,6 +442,7 @@ pub struct MetaPhoneProfile {
 pub struct MetaTestSendReport {
     pub ok: bool,
     pub verified_connection: bool,
+    pub api_accepted: bool,
     pub message_sent: bool,
     pub api_version: String,
     pub phone_id: String,
@@ -468,6 +509,7 @@ pub async fn verify_and_test_send_whatsapp(
             return MetaTestSendReport {
                 ok: false,
                 verified_connection: false,
+                api_accepted: false,
                 message_sent: false,
                 api_version: version.to_owned(),
                 phone_id: phone_id.to_owned(),
@@ -501,6 +543,7 @@ pub async fn verify_and_test_send_whatsapp(
         return MetaTestSendReport {
             ok: verified_connection,
             verified_connection,
+            api_accepted: false,
             message_sent: false,
             api_version: version.to_owned(),
             phone_id: phone_id.to_owned(),
@@ -518,6 +561,7 @@ pub async fn verify_and_test_send_whatsapp(
         return MetaTestSendReport {
             ok: false,
             verified_connection: false,
+            api_accepted: false,
             message_sent: false,
             api_version: version.to_owned(),
             phone_id: phone_id.to_owned(),
@@ -557,15 +601,22 @@ pub async fn verify_and_test_send_whatsapp(
                     .and_then(|arr| arr.first())
                     .and_then(|m| m.get("id"))
                     .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
                     .map(ToOwned::to_owned);
+                let has_msg_id = message_id.is_some();
                 let summary = match &message_id {
-                    Some(id) => format!("Delivered test WhatsApp message (id: {id})"),
-                    None => format!("Meta Cloud API accepted test message (HTTP {status})"),
+                    Some(id) => format!(
+                        "Meta Cloud API accepted test message (id: {id}); delivery to recipient occurs asynchronously."
+                    ),
+                    None => format!(
+                        "Meta Cloud API returned HTTP {status} without a message ID; verify recipient number and account status."
+                    ),
                 };
                 MetaTestSendReport {
-                    ok: true,
+                    ok: has_msg_id,
                     verified_connection: true,
-                    message_sent: true,
+                    api_accepted: true,
+                    message_sent: has_msg_id,
                     api_version: version.to_owned(),
                     phone_id: phone_id.to_owned(),
                     verify_http_status: verify_status,
@@ -580,6 +631,7 @@ pub async fn verify_and_test_send_whatsapp(
                 MetaTestSendReport {
                     ok: false,
                     verified_connection: true,
+                    api_accepted: false,
                     message_sent: false,
                     api_version: version.to_owned(),
                     phone_id: phone_id.to_owned(),
@@ -599,6 +651,7 @@ pub async fn verify_and_test_send_whatsapp(
             MetaTestSendReport {
                 ok: false,
                 verified_connection: true,
+                api_accepted: false,
                 message_sent: false,
                 api_version: version.to_owned(),
                 phone_id: phone_id.to_owned(),

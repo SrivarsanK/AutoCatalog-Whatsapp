@@ -101,6 +101,7 @@ struct CacheState {
     last_error: Option<String>,
     stale: bool,
     managed_source_label: Option<&'static str>,
+    revision: u64,
 }
 
 /// Thread-safe catalog cache with single-flight refresh coalescing, failure backoff,
@@ -167,22 +168,28 @@ impl CatalogStore {
         guard.last_error = None;
         guard.stale = false;
         guard.managed_source_label = None;
+        guard.revision = 0;
     }
 
-    /// Immediately overwrite the in-memory catalog cache after SQLite CRUD, import, or Sheet sync
-    /// so both WhatsApp bot replies and Simulator requests observe changes with 0ms lag.
-    pub async fn replace_cached_products(
+    /// Immediately publish a committed SQLite catalog snapshot, rejecting any older revision
+    /// so concurrent refreshes or interleaved mutations can never restore stale rows.
+    pub async fn replace_cached_products_at_revision(
         &self,
         products: Vec<Product>,
         source_label: &'static str,
+        revision: u64,
     ) {
         let mut guard = self.cache.write().await;
+        if revision < guard.revision {
+            return;
+        }
         guard.products = Arc::new(products);
         guard.last_fetch = Some(Instant::now());
         guard.last_failed_refresh = None;
         guard.last_error = None;
         guard.stale = false;
         guard.managed_source_label = Some(source_label);
+        guard.revision = revision;
     }
 
     pub async fn health_snapshot(&self) -> CatalogHealth {
@@ -229,9 +236,18 @@ impl CatalogStore {
         }
 
         match self.load_from_source().await {
-            Ok((products, source_label)) => {
+            Ok((products, source_label, loaded_revision)) => {
                 let products = Arc::new(products);
                 let mut guard = self.cache.write().await;
+                if let Some(rev) = loaded_revision
+                    && rev < guard.revision
+                {
+                    return Ok(CatalogFetchOutcome {
+                        products: Arc::clone(&guard.products),
+                        served_stale: guard.stale,
+                        fetch_error: None,
+                    });
+                }
                 if guard.last_fetch.is_none()
                     && let Some(first) = products.first()
                 {
@@ -249,6 +265,9 @@ impl CatalogStore {
                 guard.last_error = None;
                 guard.stale = false;
                 guard.managed_source_label = Some(source_label);
+                if let Some(rev) = loaded_revision {
+                    guard.revision = rev;
+                }
                 Ok(CatalogFetchOutcome {
                     products,
                     served_stale: false,
@@ -304,44 +323,42 @@ impl CatalogStore {
         None
     }
 
-    async fn load_from_source(&self) -> Result<(Vec<Product>, &'static str), CatalogError> {
+    async fn load_from_source(
+        &self,
+    ) -> Result<(Vec<Product>, &'static str, Option<u64>), CatalogError> {
         match &self.source {
-            CatalogSource::BundledSample => {
-                Ok((parse_catalog_csv(BUNDLED_SAMPLE_CSV)?, "bundled_sample"))
-            }
+            CatalogSource::BundledSample => Ok((
+                parse_catalog_csv(BUNDLED_SAMPLE_CSV)?,
+                "bundled_sample",
+                None,
+            )),
             CatalogSource::RemoteCsv { url, client } => {
-                Ok((fetch_remote_csv(url, client).await?, "remote_csv"))
+                Ok((fetch_remote_csv(url, client).await?, "remote_csv", None))
             }
             CatalogSource::Managed {
                 storage,
                 fallback_remote,
             } => {
-                let initialized = storage
-                    .is_catalog_initialized()
+                if let Some(snapshot) = storage
+                    .load_managed_catalog_snapshot()
                     .await
-                    .map_err(|e| CatalogError::Fetch(e.to_string()))?;
-                if initialized {
-                    let items = storage
-                        .list_catalog_items()
-                        .await
-                        .map_err(|e| CatalogError::Fetch(e.to_string()))?;
-                    let has_sheet = storage
-                        .get_setting("sheet_csv_url")
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|u| !u.trim().is_empty());
-                    let label = if has_sheet {
+                    .map_err(|e| CatalogError::Fetch(e.to_string()))?
+                {
+                    let label = if snapshot.has_sheet_source {
                         "google_sheet"
                     } else {
                         "sqlite_managed"
                     };
-                    return Ok((items, label));
+                    return Ok((snapshot.items, label, Some(snapshot.revision)));
                 }
                 if let Some((url, client)) = fallback_remote {
-                    return Ok((fetch_remote_csv(url, client).await?, "remote_csv"));
+                    return Ok((fetch_remote_csv(url, client).await?, "remote_csv", None));
                 }
-                Ok((parse_catalog_csv(BUNDLED_SAMPLE_CSV)?, "bundled_sample"))
+                Ok((
+                    parse_catalog_csv(BUNDLED_SAMPLE_CSV)?,
+                    "bundled_sample",
+                    None,
+                ))
             }
         }
     }
@@ -887,15 +904,15 @@ fn neutralize_csv_formula(cell: &str) -> String {
 }
 
 fn url_encode_sku(sku: &str) -> String {
-    sku.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c.to_string()
-            } else {
-                format!("%{:02X}", c as u32)
-            }
-        })
-        .collect()
+    let mut encoded = String::with_capacity(sku.len());
+    for byte in sku.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 /// Parse a published Google Sheets CSV into typed `Product` records.
@@ -1252,5 +1269,11 @@ mod tests {
         let compact_lte = search_products(&items, "kurti<=449");
         assert_eq!(compact_lte.len(), 1);
         assert_eq!(compact_lte[0].sku, "SKU-101");
+    }
+
+    #[test]
+    fn url_encode_sku_encodes_utf8_bytes_not_codepoints() {
+        assert_eq!(url_encode_sku("SKU-101"), "SKU-101");
+        assert_eq!(url_encode_sku("café"), "caf%C3%A9");
     }
 }

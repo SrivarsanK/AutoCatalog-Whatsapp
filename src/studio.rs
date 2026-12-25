@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
@@ -9,12 +11,12 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::Mutex as AsyncMutex;
 
-use crate::ai::{AiAssistant, AiTestOutcome};
+use crate::ai::{AiAssistant, AiTestOutcome, VerifiedProductSummary};
 use crate::catalog::{
-    BUNDLED_SAMPLE_CSV, CatalogError, MAX_CATALOG_ITEMS, Product, ProductInput,
-    export_meta_commerce_csv, export_sheet_csv, fetch_sheet_csv_safe, parse_catalog_csv,
-    validate_product_input,
+    CatalogError, MAX_CATALOG_ITEMS, Product, ProductInput, export_meta_commerce_csv,
+    export_sheet_csv, fetch_sheet_csv_safe, parse_catalog_csv, validate_product_input,
 };
 use crate::config::{Config, RunMode};
 use crate::http::{AppState, extract_client_ip, verify_token_constant_time};
@@ -23,7 +25,7 @@ use crate::rate_limit::{FailurePenaltyLimiter, KeyedLimiter};
 use crate::settings::{
     AiSettingsPatch, RuntimeSettings, SettingsError, WhatsAppSettingsPatch, validate_phone_number,
 };
-use crate::storage::StorageError;
+use crate::storage::{CatalogSnapshot, StorageError};
 use crate::whatsapp::{TransportKind, verify_and_test_send_whatsapp};
 
 const MAX_SETTINGS_BODY_BYTES: usize = 32 * 1024;
@@ -38,6 +40,7 @@ pub struct StudioRuntime {
     pub studio_limiter: KeyedLimiter,
     pub test_action_limiter: KeyedLimiter,
     pub auth_fail_limiter: FailurePenaltyLimiter,
+    pub catalog_mutation_lock: AsyncMutex<()>,
 }
 
 impl StudioRuntime {
@@ -53,6 +56,7 @@ impl StudioRuntime {
             studio_limiter: KeyedLimiter::per_minute(90),
             test_action_limiter: KeyedLimiter::per_minute(12),
             auth_fail_limiter: FailurePenaltyLimiter::per_minute(15),
+            catalog_mutation_lock: AsyncMutex::new(()),
         })
     }
 
@@ -189,6 +193,15 @@ fn check_csrf_fetch_metadata(headers: &HeaderMap) -> Result<(), Response> {
     Ok(())
 }
 
+/// Enforce the administrative boundary for Studio endpoints:
+/// - Whenever `ADMIN_DASHBOARD_TOKEN` is set, ALL Studio endpoints (read + write) require a valid
+///   constant-time verified token.
+/// - When `ADMIN_DASHBOARD_TOKEN` is NOT set:
+///   * In `Production` mode: ALL Studio endpoints fail closed (`403 Forbidden`).
+///   * In `SimulatorOnly` mode (e.g. the public Render demo): ALL mutating and outbound
+///     control-plane endpoints fail closed (`403 Forbidden`) so anonymous visitors cannot modify
+///     shared catalog/settings or trigger outbound network requests; strictly masked read-only
+///     views remain available for public demo exploration.
 fn authorize_studio(
     state: &AppState,
     extensions: &Extensions,
@@ -226,18 +239,20 @@ fn authorize_studio(
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "error": "Admin dashboard token required",
-                    "auth_required": true
+                    "auth_required": true,
+                    "token_configured": true
                 })),
             )
                 .into_response());
         }
         state.studio.auth_fail_limiter.record_verified(&client_ip);
-    } else if state.config.run_mode == RunMode::Production {
+    } else if state.config.run_mode == RunMode::Production || mutating {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "Configure ADMIN_DASHBOARD_TOKEN to enable Studio admin endpoints in production mode",
-                "auth_required": true
+                "error": "Configure ADMIN_DASHBOARD_TOKEN on the server to authorize Studio control-plane changes",
+                "auth_required": true,
+                "token_configured": false
             })),
         )
             .into_response());
@@ -263,15 +278,21 @@ async fn studio_status_handler(
     extensions: Extensions,
     headers: HeaderMap,
 ) -> Response {
-    let auth_required = state.config.admin_dashboard_token.is_some()
-        || state.config.run_mode == RunMode::Production;
+    let token_configured = state.config.admin_dashboard_token.is_some();
+    let live_mode_allowed = state.config.run_mode != RunMode::SimulatorOnly;
 
-    if auth_required
-        && authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard).is_err()
-    {
+    let read_authorized =
+        authorize_studio(&state, &extensions, &headers, false, RateBucket::Standard).is_ok();
+    let write_authorized = token_configured
+        && authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard).is_ok();
+
+    if !read_authorized {
         return Json(json!({
             "auth_required": true,
+            "token_configured": token_configured,
             "unlocked": false,
+            "admin_writable": false,
+            "live_mode_allowed": live_mode_allowed,
             "run_mode": state.config.run_mode.as_str(),
         }))
         .into_response();
@@ -282,8 +303,11 @@ async fn studio_status_handler(
     let catalog = state.catalog.health_snapshot().await;
 
     Json(json!({
-        "auth_required": auth_required,
+        "auth_required": token_configured || !write_authorized,
+        "token_configured": token_configured,
         "unlocked": true,
+        "admin_writable": write_authorized,
+        "live_mode_allowed": live_mode_allowed,
         "run_mode": state.config.run_mode.as_str(),
         "shop_name": wa.shop_name,
         "whatsapp": {
@@ -332,17 +356,76 @@ async fn update_whatsapp_settings_handler(
         return resp;
     }
 
-    match state
+    let pending_to_recover = Arc::new(AtomicUsize::new(0));
+    let fenced_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatcher = state.dispatcher.clone();
+    let pending_c = Arc::clone(&pending_to_recover);
+    let fenced_c = Arc::clone(&fenced_flag);
+
+    let result = state
         .studio
         .settings
-        .update_whatsapp(&state.storage, patch)
-        .await
-    {
-        Ok(view) => Json(view).into_response(),
+        .update_whatsapp_coordinated(&state.storage, patch, move |transition| {
+            let dispatcher = dispatcher.clone();
+            let pending_c = Arc::clone(&pending_c);
+            let fenced_c = Arc::clone(&fenced_c);
+            let activating_live_owner = transition.next_live
+                && (!transition.prev_live || transition.prev_phone_id != transition.next_phone_id);
+            let next_phone_id = transition.next_phone_id.clone();
+            async move {
+                if activating_live_owner && let Some(ref owner_pid) = next_phone_id {
+                    let pending = dispatcher.prepare_live_recovery_fence(owner_pid).await?;
+                    pending_c.store(pending, Ordering::SeqCst);
+                    if pending > 0 {
+                        fenced_c.store(true, Ordering::SeqCst);
+                    }
+                }
+                Ok(())
+            }
+        })
+        .await;
+
+    match result {
+        Ok((view, transition)) => {
+            let pending = pending_to_recover.load(Ordering::SeqCst);
+            if transition.next_live
+                && pending > 0
+                && let Some(ref owner_pid) = transition.next_phone_id
+            {
+                state.dispatcher.spawn_fenced_recovery(owner_pid, pending);
+            } else if transition.prev_live
+                && (!transition.next_live || transition.prev_phone_id != transition.next_phone_id)
+            {
+                // Briefly drain in-flight live workers; any queued row whose owner or live mode
+                // no longer matches returns DeferredForOwner and stays safely pending in SQLite.
+                let _ = state.dispatcher.drain(Duration::from_secs(2)).await;
+            }
+            Json(view).into_response()
+        }
         Err(SettingsError::Validation(msg)) => {
+            if fenced_flag.load(Ordering::SeqCst) {
+                state.dispatcher.abort_recovery_fence();
+            }
             (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
         }
+        Err(SettingsError::Storage(StorageError::UnownedPendingMigration(count))) => {
+            if fenced_flag.load(Ordering::SeqCst) {
+                state.dispatcher.abort_recovery_fence();
+            }
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "Cannot activate live mode while {count} legacy unowned pending webhook row(s) exist in SQLite; assign or clear them first."
+                    )
+                })),
+            )
+                .into_response()
+        }
         Err(SettingsError::Storage(err)) => {
+            if fenced_flag.load(Ordering::SeqCst) {
+                state.dispatcher.abort_recovery_fence();
+            }
             tracing::error!(error = %err, "Failed to persist WhatsApp settings");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -370,6 +453,7 @@ async fn whatsapp_status_handler(
 
     Json(json!({
         "live_mode": wa.live_mode,
+        "live_mode_allowed": state.config.run_mode != RunMode::SimulatorOnly,
         "effective_transport": wa.effective_transport,
         "ready_for_live": wa.ready_for_live,
         "missing_fields": wa.missing_fields,
@@ -415,6 +499,16 @@ async fn whatsapp_test_send_handler(
         RateBucket::ExternalTest,
     ) {
         return resp;
+    }
+
+    if state.config.run_mode == RunMode::SimulatorOnly {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "SIMULATOR_ONLY=true permanently disables outbound Meta WhatsApp API calls; deploy with SIMULATOR_ONLY=false and ADMIN_DASHBOARD_TOKEN."
+            })),
+        )
+            .into_response();
     }
 
     let snap = state.studio.settings.whatsapp_snapshot();
@@ -490,31 +584,28 @@ async fn whatsapp_test_send_handler(
 // Pillar 2: Catalog Setup, CRUD, Google Sheets Live Sync & Meta CSV Export
 // ---------------------------------------------------------------------------
 
-async fn current_catalog_seed(state: &AppState) -> Vec<Product> {
-    match state.catalog.fetch_catalog().await {
-        Ok(outcome) => (*outcome.products).clone(),
-        Err(_) => parse_catalog_csv(BUNDLED_SAMPLE_CSV).unwrap_or_default(),
-    }
+async fn current_catalog_seed(state: &AppState) -> Result<Vec<Product>, CatalogError> {
+    state
+        .catalog
+        .fetch_catalog()
+        .await
+        .map(|outcome| (*outcome.products).clone())
 }
 
-async fn refresh_managed_catalog_cache(state: &AppState) -> Result<Vec<Product>, StorageError> {
-    let items = state.storage.list_catalog_items().await?;
-    let source_label = if state
-        .studio
-        .settings
-        .catalog_snapshot()
-        .sheet_csv_url
-        .is_some()
-    {
+async fn publish_catalog_snapshot(state: &AppState, snapshot: &CatalogSnapshot) {
+    let source_label = if snapshot.has_sheet_source {
         "google_sheet"
     } else {
         "sqlite_managed"
     };
     state
         .catalog
-        .replace_cached_products(items.clone(), source_label)
+        .replace_cached_products_at_revision(
+            snapshot.items.clone(),
+            source_label,
+            snapshot.revision,
+        )
         .await;
-    Ok(items)
 }
 
 #[derive(Serialize)]
@@ -585,40 +676,35 @@ async fn create_catalog_item_handler(
         }
     };
 
-    let seed = current_catalog_seed(&state).await;
-    if seed.len() >= MAX_CATALOG_ITEMS {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("Catalog reached maximum limit of {MAX_CATALOG_ITEMS} products")
-            })),
-        )
-            .into_response();
-    }
+    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
+    let seed = match current_catalog_seed(&state).await {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::error!(error = %err, "Cannot seed catalog for create because active catalog fetch failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
+            )
+                .into_response();
+        }
+    };
 
     match state
         .storage
         .create_catalog_item(&product, Some(seed))
         .await
     {
-        Ok(()) => match refresh_managed_catalog_cache(&state).await {
-            Ok(items) => (
+        Ok(snapshot) => {
+            publish_catalog_snapshot(&state, &snapshot).await;
+            (
                 StatusCode::CREATED,
                 Json(json!({
                     "item": product,
-                    "total_items": items.len()
+                    "total_items": snapshot.items.len()
                 })),
             )
-                .into_response(),
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to refresh catalog cache after create");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Saved item but failed to refresh catalog cache" })),
-                )
-                    .into_response()
-            }
-        },
+                .into_response()
+        }
         Err(StorageError::CatalogFull(max)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -664,37 +750,35 @@ async fn update_catalog_item_handler(
         }
     };
 
-    let seed = current_catalog_seed(&state).await;
+    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
+    let seed = match current_catalog_seed(&state).await {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::error!(error = %err, "Cannot seed catalog for update because active catalog fetch failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
+            )
+                .into_response();
+        }
+    };
+
     match state
         .storage
         .update_catalog_item(&existing_sku, &product, Some(seed))
         .await
     {
-        Ok(()) => match refresh_managed_catalog_cache(&state).await {
-            Ok(items) => Json(json!({
+        Ok(snapshot) => {
+            publish_catalog_snapshot(&state, &snapshot).await;
+            Json(json!({
                 "item": product,
-                "total_items": items.len()
+                "total_items": snapshot.items.len()
             }))
-            .into_response(),
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to refresh catalog cache after update");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Updated item but failed to refresh catalog cache" })),
-                )
-                    .into_response()
-            }
-        },
+            .into_response()
+        }
         Err(StorageError::NotFound(sku)) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Product SKU `{sku}` was not found") })),
-        )
-            .into_response(),
-        Err(StorageError::CatalogFull(max)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("Catalog reached maximum limit of {max} products")
-            })),
         )
             .into_response(),
         Err(StorageError::DuplicateSku(sku)) => (
@@ -723,23 +807,28 @@ async fn delete_catalog_item_handler(
         return resp;
     }
 
-    let seed = current_catalog_seed(&state).await;
+    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
+    let seed = match current_catalog_seed(&state).await {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::error!(error = %err, "Cannot seed catalog for delete because active catalog fetch failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
+            )
+                .into_response();
+        }
+    };
+
     match state.storage.delete_catalog_item(&sku, Some(seed)).await {
-        Ok(()) => match refresh_managed_catalog_cache(&state).await {
-            Ok(items) => Json(json!({
+        Ok(snapshot) => {
+            publish_catalog_snapshot(&state, &snapshot).await;
+            Json(json!({
                 "deleted_sku": sku,
-                "total_items": items.len()
+                "total_items": snapshot.items.len()
             }))
-            .into_response(),
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to refresh catalog cache after delete");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Deleted item but failed to refresh catalog cache" })),
-                )
-                    .into_response()
-            }
-        },
+            .into_response()
+        }
         Err(StorageError::NotFound(missing)) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Product SKU `{missing}` was not found") })),
@@ -778,6 +867,8 @@ async fn sync_sheet_handler(
         return resp;
     }
 
+    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
+
     let requested_url = req
         .sheet_csv_url
         .as_deref()
@@ -785,13 +876,13 @@ async fn sync_sheet_handler(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let (target_url, should_persist_url) = match requested_url {
-        Some(url) => (url, true),
+    let (target_url, persist_url) = match requested_url {
+        Some(url) => (url.clone(), Some(url)),
         None => {
             match state.studio.settings.catalog_snapshot().sheet_csv_url {
-                Some(saved) => (saved, false),
+                Some(saved) => (saved.clone(), Some(saved)),
                 None => match state.config.sheet_csv_url.clone() {
-                    Some(env_url) => (env_url, false),
+                    Some(env_url) => (env_url, None),
                     None => {
                         return (
                         StatusCode::BAD_REQUEST,
@@ -826,49 +917,48 @@ async fn sync_sheet_handler(
             }
         };
 
-    let normalized_products = normalize_imported_skus(products);
-    let synced_count = match state
+    let normalized_products = normalize_imported_skus(products, &[]);
+    let (synced_count, snapshot) = match state
         .storage
-        .replace_all_catalog_items(normalized_products)
+        .replace_all_catalog_items_with_sheet(normalized_products, persist_url.clone())
         .await
     {
-        Ok(n) => n,
+        Ok(res) => res,
+        Err(StorageError::CatalogFull(max)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("Sheet contains more than the maximum {max} distinct products")
+                })),
+            )
+                .into_response();
+        }
         Err(err) => {
-            tracing::error!(error = %err, "Failed to persist synced Google Sheet items");
+            tracing::error!(error = %err, "Failed to atomically persist synced Google Sheet items and URL");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Fetched Google Sheet but failed to persist items to SQLite" })),
+                Json(json!({ "error": "Fetched Google Sheet but failed to commit catalog revision to SQLite" })),
             )
                 .into_response();
         }
     };
 
-    let _ = state
+    state
         .studio
         .settings
-        .record_sheet_sync(
-            &state.storage,
-            should_persist_url.then_some(target_url),
-            synced_count,
-        )
+        .publish_sheet_sync_metadata(persist_url, synced_count, snapshot.synced_at)
         .await;
+    publish_catalog_snapshot(&state, &snapshot).await;
 
-    let items = refresh_managed_catalog_cache(&state)
-        .await
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "Failed to refresh catalog cache after Google Sheet sync");
-            Vec::new()
-        });
     let snap = state.studio.settings.catalog_snapshot();
-
     Json(json!({
         "ok": true,
         "source": "google_sheet",
         "synced_count": synced_count,
-        "total_items": items.len(),
+        "total_items": snapshot.items.len(),
         "sheet_csv_url": snap.sheet_csv_url,
         "last_sheet_sync_at": snap.last_sheet_sync_at,
-        "items": items
+        "items": snapshot.items
     }))
     .into_response()
 }
@@ -921,37 +1011,50 @@ async fn import_csv_handler(
             .into_response();
     }
 
-    let normalized = normalize_imported_skus(parsed);
+    let _mutation_guard = state.studio.catalog_mutation_lock.lock().await;
     let mode = req.mode.trim().to_ascii_lowercase();
     let res = if mode == "upsert" {
-        let seed = current_catalog_seed(&state).await;
+        let seed = match current_catalog_seed(&state).await {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::error!(error = %err, "Cannot upsert CSV because active catalog fetch failed");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "Active catalog is temporarily unavailable; please retry once it loads." })),
+                )
+                    .into_response();
+            }
+        };
+        let existing_skus: Vec<String> = seed.iter().map(|p| p.sku.clone()).collect();
+        let normalized = normalize_imported_skus(parsed, &existing_skus);
         state
             .storage
             .upsert_catalog_items(normalized, Some(seed))
             .await
     } else {
+        let normalized = normalize_imported_skus(parsed, &[]);
         state.storage.replace_all_catalog_items(normalized).await
     };
 
     match res {
-        Ok(imported_count) => match refresh_managed_catalog_cache(&state).await {
-            Ok(items) => Json(json!({
+        Ok((imported_count, snapshot)) => {
+            publish_catalog_snapshot(&state, &snapshot).await;
+            Json(json!({
                 "ok": true,
                 "mode": if mode == "upsert" { "upsert" } else { "replace" },
                 "imported_count": imported_count,
-                "total_items": items.len(),
-                "items": items
+                "total_items": snapshot.items.len(),
+                "items": snapshot.items
             }))
+            .into_response()
+        }
+        Err(StorageError::CatalogFull(max)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Import would exceed maximum catalog capacity of {max} distinct products")
+            })),
+        )
             .into_response(),
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to refresh catalog cache after CSV import");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Imported CSV but failed to refresh cache" })),
-                )
-                    .into_response()
-            }
-        },
         Err(err) => {
             tracing::error!(error = %err, "Failed to import CSV into SQLite");
             (
@@ -1052,13 +1155,34 @@ fn csv_download_response(body: String, filename: &str) -> Response {
     resp
 }
 
-fn normalize_imported_skus(products: Vec<Product>) -> Vec<Product> {
+/// Reserve all explicit SKUs in the incoming batch AND any existing SKUs (for upserts) before
+/// assigning generated `SKU-<n>` identifiers so auto-generated SKUs never collide with explicit ones.
+fn normalize_imported_skus(products: Vec<Product>, existing_skus: &[String]) -> Vec<Product> {
+    let mut reserved: HashSet<String> = existing_skus
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for p in &products {
+        let trimmed = p.sku.trim();
+        if !trimmed.is_empty() {
+            reserved.insert(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    let mut next_seq = 1usize;
     products
         .into_iter()
-        .enumerate()
-        .map(|(idx, mut p)| {
+        .map(|mut p| {
             if p.sku.trim().is_empty() {
-                p.sku = format!("SKU-{}", idx + 1);
+                loop {
+                    let candidate = format!("SKU-{next_seq}");
+                    next_seq = next_seq.saturating_add(1);
+                    if reserved.insert(candidate.to_ascii_lowercase()) {
+                        p.sku = candidate;
+                        break;
+                    }
+                }
             }
             if p.name.trim().is_empty() {
                 p.name = p.sku.clone();
@@ -1182,7 +1306,7 @@ async fn test_ai_handler(
     {
         Ok(grounded) => {
             let status_note = format!(
-                "Verified {} ({}ms, {} grounded SKUs)",
+                "Verified {} ({}ms, {} verified SKU(s))",
                 grounded.model,
                 grounded.latency_ms,
                 grounded.products.len()
@@ -1193,15 +1317,27 @@ async fn test_ai_handler(
                 .record_ai_status(&state.storage, status_note)
                 .await;
 
+            let verified_products: Vec<VerifiedProductSummary> = grounded
+                .products
+                .iter()
+                .map(|p| VerifiedProductSummary {
+                    sku: p.sku.clone(),
+                    name: p.name.clone(),
+                    formatted_price: p.formatted_price(),
+                    stock: p.stock,
+                })
+                .collect();
+
             Json(AiTestOutcome {
                 ok: true,
                 model: grounded.model,
                 latency_ms: grounded.latency_ms,
                 reply_preview: Some(grounded.intro_message),
                 recommended_skus: grounded.products.into_iter().map(|p| p.sku).collect(),
+                verified_products,
                 dropped_ungrounded_skus: grounded.dropped_ungrounded_skus,
-                grounded_verified: true,
-                price_check_rewritten: grounded.price_check_rewritten,
+                skus_verified: true,
+                prose_guard_rewritten: grounded.price_check_rewritten,
                 detected_language: grounded.detected_language,
                 error: None,
             })
@@ -1223,14 +1359,53 @@ async fn test_ai_handler(
                     latency_ms: elapsed,
                     reply_preview: None,
                     recommended_skus: Vec::new(),
+                    verified_products: Vec::new(),
                     dropped_ungrounded_skus: Vec::new(),
-                    grounded_verified: false,
-                    price_check_rewritten: false,
+                    skus_verified: false,
+                    prose_guard_rewritten: false,
                     detected_language: None,
                     error: Some(msg),
                 }),
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_imported_skus_reserves_explicit_and_existing_skus() {
+        let items = vec![
+            Product {
+                sku: String::new(),
+                name: "Tea".to_owned(),
+                category: String::new(),
+                description: String::new(),
+                keywords: String::new(),
+                price: Some(100.0),
+                currency: "INR".to_owned(),
+                stock: Some(5),
+                image_url: None,
+                upi_link: None,
+            },
+            Product {
+                sku: "SKU-1".to_owned(),
+                name: "Soap".to_owned(),
+                category: String::new(),
+                description: String::new(),
+                keywords: String::new(),
+                price: Some(50.0),
+                currency: "INR".to_owned(),
+                stock: Some(10),
+                image_url: None,
+                upi_link: None,
+            },
+        ];
+        let normalized = normalize_imported_skus(items, &["SKU-2".to_owned()]);
+        assert_eq!(normalized[0].sku, "SKU-3");
+        assert_eq!(normalized[1].sku, "SKU-1");
     }
 }

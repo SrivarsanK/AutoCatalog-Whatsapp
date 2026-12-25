@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ai::{ALLOWED_GEMINI_MODELS, DEFAULT_AI_PERSONA, is_allowed_gemini_model};
 use crate::config::{Config, RunMode, SecretString};
@@ -139,6 +140,7 @@ pub struct CatalogSettingsSnapshot {
 
 #[derive(Debug, Clone)]
 struct EffectiveState {
+    run_mode: RunMode,
     env_gemini_key: Option<SecretString>,
     whatsapp: WhatsAppSettingsSnapshot,
     ai: AiSettingsSnapshot,
@@ -216,9 +218,12 @@ pub struct AiSettingsPatch {
 }
 
 /// Thread-safe runtime merchant settings hot-reloadable via SQLite `merchant_settings`.
+/// All snapshot-persist-publish operations are serialized under `mutation_lock` so concurrent
+/// updates or status writes can never overwrite each other in memory or diverge from SQLite.
 #[derive(Clone)]
 pub struct RuntimeSettings {
     inner: Arc<RwLock<EffectiveState>>,
+    mutation_lock: Arc<AsyncMutex<()>>,
     db_path: Arc<str>,
 }
 
@@ -255,57 +260,57 @@ impl RuntimeSettings {
                 .filter(|v| !v.is_empty())
         };
 
-        // In SIMULATOR_ONLY mode, do NOT inherit stale WA_TOKEN/PHONE_ID from env vars so the
-        // startup DryRun invariant remains airtight unless explicitly configured via SQLite.
+        // Distinguish an explicitly cleared override (`Some("")` in SQLite) from an absent
+        // override (`None`) so clearing a WhatsApp credential survives process restarts.
+        let resolve_override = |key: &str, env_fallback: Option<String>| -> Option<String> {
+            match persisted.get(key) {
+                Some(v) => {
+                    let trimmed = v.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                None => env_fallback,
+            }
+        };
+
+        // SIMULATOR_ONLY permanently rules out live WhatsApp delivery authority.
         let (env_phone_id, env_wa_token) = if config.run_mode == RunMode::SimulatorOnly {
             (None, None)
         } else {
             (config.phone_id.clone(), config.wa_token.clone())
         };
 
-        let phone_id = persisted_non_empty(KEY_WA_PHONE_ID).or(env_phone_id);
-        let wa_token = persisted_non_empty(KEY_WA_TOKEN)
-            .map(SecretString::new)
-            .or(env_wa_token);
-        let app_secret = persisted_non_empty(KEY_WA_APP_SECRET)
-            .map(SecretString::new)
-            .or_else(|| config.app_secret.clone());
-        let verify_token = persisted_non_empty(KEY_WA_VERIFY_TOKEN)
-            .map(SecretString::new)
-            .or_else(|| config.verify_token.clone());
-        let catalog_id = match persisted.get(KEY_WA_CATALOG_ID) {
-            Some(v) => {
-                let trimmed = v.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            }
-            None => config.catalog_id.clone(),
-        };
+        let phone_id = resolve_override(KEY_WA_PHONE_ID, env_phone_id);
+        let wa_token = resolve_override(KEY_WA_TOKEN, env_wa_token.map(|s| s.expose().to_owned()))
+            .map(SecretString::new);
+        let app_secret = resolve_override(
+            KEY_WA_APP_SECRET,
+            config.app_secret.as_ref().map(|s| s.expose().to_owned()),
+        )
+        .map(SecretString::new);
+        let verify_token = resolve_override(
+            KEY_WA_VERIFY_TOKEN,
+            config.verify_token.as_ref().map(|s| s.expose().to_owned()),
+        )
+        .map(SecretString::new);
+        let catalog_id = resolve_override(KEY_WA_CATALOG_ID, config.catalog_id.clone());
         let meta_api_version = persisted_non_empty(KEY_WA_API_VERSION)
             .filter(|v| validate_meta_api_version(v).is_ok())
             .unwrap_or_else(|| config.meta_api_version.clone());
         let shop_name =
             persisted_non_empty(KEY_SHOP_NAME).unwrap_or_else(|| config.shop_name.clone());
-        let support_contact = match persisted.get(KEY_SUPPORT_CONTACT) {
-            Some(v) => {
-                let trimmed = v.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            }
-            None => config.support_contact.clone(),
-        };
-        let admin_phone = match persisted.get(KEY_ADMIN_PHONE) {
-            Some(v) => {
-                let trimmed = v.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            }
-            None => config.admin_phone.clone(),
-        };
+        let support_contact = resolve_override(KEY_SUPPORT_CONTACT, config.support_contact.clone());
+        let admin_phone = resolve_override(KEY_ADMIN_PHONE, config.admin_phone.clone());
 
         let explicit_live = persisted
             .get(KEY_WA_LIVE_MODE)
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
 
         let mut wa = WhatsAppSettingsSnapshot {
-            live_mode: explicit_live.unwrap_or(startup_transport_kind == TransportKind::MetaCloud),
+            live_mode: if config.run_mode == RunMode::SimulatorOnly {
+                false
+            } else {
+                explicit_live.unwrap_or(startup_transport_kind == TransportKind::MetaCloud)
+            },
             phone_id,
             wa_token,
             app_secret,
@@ -320,7 +325,7 @@ impl RuntimeSettings {
                 .get(KEY_WA_LAST_TEST_AT)
                 .and_then(|s| s.parse::<i64>().ok()),
         };
-        if wa.live_mode && !wa.ready_for_live() && explicit_live.is_some() {
+        if wa.live_mode && !wa.ready_for_live() {
             wa.live_mode = false;
         }
 
@@ -373,13 +378,22 @@ impl RuntimeSettings {
 
         Self {
             inner: Arc::new(RwLock::new(EffectiveState {
+                run_mode: config.run_mode,
                 env_gemini_key: config.gemini_api_key.clone(),
                 whatsapp: wa,
                 ai,
                 catalog,
             })),
+            mutation_lock: Arc::new(AsyncMutex::new(())),
             db_path: Arc::from(config.db_path.as_str()),
         }
+    }
+
+    pub fn run_mode(&self) -> RunMode {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_mode
     }
 
     pub fn whatsapp_snapshot(&self) -> WhatsAppSettingsSnapshot {
@@ -407,7 +421,11 @@ impl RuntimeSettings {
     }
 
     pub fn effective_transport_kind(&self) -> TransportKind {
-        self.whatsapp_snapshot().effective_transport_kind()
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        if guard.run_mode == RunMode::SimulatorOnly {
+            return TransportKind::DryRun;
+        }
+        guard.whatsapp.effective_transport_kind()
     }
 
     pub fn effective_reply_mode(&self) -> ReplyMode {
@@ -471,20 +489,32 @@ impl RuntimeSettings {
         }
     }
 
-    /// Validate, persist to SQLite, and hot-apply WhatsApp Cloud API settings without restart.
-    pub async fn update_whatsapp(
+    /// Serialized snapshot-validate-persist-publish flow for WhatsApp settings, with an optional
+    /// pre-publish hook used to fence/validate durable inbox recovery before opening live intake.
+    pub async fn update_whatsapp_coordinated<F, Fut>(
         &self,
         storage: &StateStore,
         patch: WhatsAppSettingsPatch,
-    ) -> Result<WhatsAppSettingsView, SettingsError> {
-        let mut next = self.whatsapp_snapshot();
+        before_publish: F,
+    ) -> Result<(WhatsAppSettingsView, WhatsAppTransition), SettingsError>
+    where
+        F: FnOnce(&WhatsAppTransition) -> Fut,
+        Fut: std::future::Future<Output = Result<(), SettingsError>>,
+    {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let (run_mode, prev) = {
+            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            (guard.run_mode, guard.whatsapp.clone())
+        };
+        let mut next = prev.clone();
         let mut db_updates: Vec<(String, Option<String>)> = Vec::new();
 
         if let Some(raw_phone_id) = patch.phone_id {
             let trimmed = raw_phone_id.trim();
             if trimmed.is_empty() {
                 next.phone_id = None;
-                db_updates.push((KEY_WA_PHONE_ID.to_owned(), None));
+                // Store explicit empty marker so clearing survives restart without restoring env.
+                db_updates.push((KEY_WA_PHONE_ID.to_owned(), Some(String::new())));
             } else {
                 validate_meta_identifier("phone_id", trimmed)?;
                 next.phone_id = Some(trimmed.to_owned());
@@ -494,7 +524,7 @@ impl RuntimeSettings {
 
         if patch.clear_wa_token {
             next.wa_token = None;
-            db_updates.push((KEY_WA_TOKEN.to_owned(), None));
+            db_updates.push((KEY_WA_TOKEN.to_owned(), Some(String::new())));
         } else if let Some(raw_tok) = patch.wa_token {
             let trimmed = raw_tok.trim();
             if !trimmed.is_empty() {
@@ -510,7 +540,7 @@ impl RuntimeSettings {
 
         if patch.clear_app_secret {
             next.app_secret = None;
-            db_updates.push((KEY_WA_APP_SECRET.to_owned(), None));
+            db_updates.push((KEY_WA_APP_SECRET.to_owned(), Some(String::new())));
         } else if let Some(raw_sec) = patch.app_secret {
             let trimmed = raw_sec.trim();
             if !trimmed.is_empty() {
@@ -526,7 +556,7 @@ impl RuntimeSettings {
 
         if patch.clear_verify_token {
             next.verify_token = None;
-            db_updates.push((KEY_WA_VERIFY_TOKEN.to_owned(), None));
+            db_updates.push((KEY_WA_VERIFY_TOKEN.to_owned(), Some(String::new())));
         } else if let Some(raw_ver) = patch.verify_token {
             let trimmed = raw_ver.trim();
             if !trimmed.is_empty() {
@@ -590,6 +620,12 @@ impl RuntimeSettings {
 
         if let Some(requested_live) = patch.live_mode {
             if requested_live {
+                if run_mode == RunMode::SimulatorOnly {
+                    return Err(SettingsError::Validation(
+                        "SIMULATOR_ONLY=true permanently disables live Meta WhatsApp Cloud API delivery; deploy with SIMULATOR_ONLY=false and ADMIN_DASHBOARD_TOKEN to activate live mode."
+                            .to_owned(),
+                    ));
+                }
                 let missing = next.missing_live_fields();
                 if !missing.is_empty() {
                     return Err(SettingsError::Validation(format!(
@@ -610,6 +646,17 @@ impl RuntimeSettings {
             db_updates.push((KEY_WA_LIVE_MODE.to_owned(), Some("false".to_owned())));
         }
 
+        let transition = WhatsAppTransition {
+            prev_live: run_mode != RunMode::SimulatorOnly
+                && prev.effective_transport_kind() == TransportKind::MetaCloud,
+            prev_phone_id: prev.phone_id.clone(),
+            next_live: run_mode != RunMode::SimulatorOnly
+                && next.effective_transport_kind() == TransportKind::MetaCloud,
+            next_phone_id: next.phone_id.clone(),
+        };
+
+        before_publish(&transition).await?;
+
         storage.set_settings_batch(db_updates).await?;
 
         {
@@ -617,7 +664,19 @@ impl RuntimeSettings {
             guard.whatsapp = next;
         }
 
-        Ok(self.whatsapp_masked_view())
+        Ok((self.whatsapp_masked_view(), transition))
+    }
+
+    /// Validate, persist to SQLite, and hot-apply WhatsApp Cloud API settings without restart.
+    pub async fn update_whatsapp(
+        &self,
+        storage: &StateStore,
+        patch: WhatsAppSettingsPatch,
+    ) -> Result<WhatsAppSettingsView, SettingsError> {
+        let (view, _) = self
+            .update_whatsapp_coordinated(storage, patch, |_| async { Ok(()) })
+            .await?;
+        Ok(view)
     }
 
     pub async fn record_whatsapp_test(
@@ -625,6 +684,7 @@ impl RuntimeSettings {
         storage: &StateStore,
         status_summary: String,
     ) -> Result<(), StorageError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
         let now = unix_now_secs();
         let bounded: String = status_summary.chars().take(240).collect();
         storage
@@ -645,6 +705,7 @@ impl RuntimeSettings {
         storage: &StateStore,
         patch: AiSettingsPatch,
     ) -> Result<AiSettingsView, SettingsError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
         let (mut next, env_gemini_key) = {
             let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
             (guard.ai.clone(), guard.env_gemini_key.clone())
@@ -729,6 +790,7 @@ impl RuntimeSettings {
         storage: &StateStore,
         status_summary: String,
     ) -> Result<(), StorageError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
         let now = unix_now_secs();
         let bounded: String = status_summary.chars().take(240).collect();
         storage
@@ -743,32 +805,30 @@ impl RuntimeSettings {
         Ok(())
     }
 
-    pub async fn record_sheet_sync(
+    /// Update in-memory catalog sync metadata after SQLite has atomically committed both
+    /// the replacement catalog rows and `sheet_csv_url`/`sheet_last_sync_*` keys.
+    pub async fn publish_sheet_sync_metadata(
         &self,
-        storage: &StateStore,
         sheet_url: Option<String>,
         item_count: usize,
-    ) -> Result<(), StorageError> {
-        let now = unix_now_secs();
-        let mut updates = vec![
-            (KEY_SHEET_LAST_SYNC_AT.to_owned(), Some(now.to_string())),
-            (
-                KEY_SHEET_LAST_SYNC_COUNT.to_owned(),
-                Some(item_count.to_string()),
-            ),
-        ];
-        if let Some(ref url) = sheet_url {
-            updates.push((KEY_SHEET_CSV_URL.to_owned(), Some(url.clone())));
-        }
-        storage.set_settings_batch(updates).await?;
+        synced_at: i64,
+    ) {
+        let _mutation_guard = self.mutation_lock.lock().await;
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
         if let Some(url) = sheet_url {
             guard.catalog.sheet_csv_url = Some(url);
         }
-        guard.catalog.last_sheet_sync_at = Some(now);
+        guard.catalog.last_sheet_sync_at = Some(synced_at);
         guard.catalog.last_sheet_sync_count = Some(item_count);
-        Ok(())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct WhatsAppTransition {
+    pub prev_live: bool,
+    pub prev_phone_id: Option<String>,
+    pub next_live: bool,
+    pub next_phone_id: Option<String>,
 }
 
 /// Mask any secret for safe read-only API responses; never exposes short secrets or full tokens.

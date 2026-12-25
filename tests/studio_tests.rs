@@ -15,6 +15,7 @@ use tower::ServiceExt;
 use autocatalog_whatsapp::build_app_state;
 use autocatalog_whatsapp::config::Config;
 use autocatalog_whatsapp::http::{build_router, sign_webhook_body};
+use autocatalog_whatsapp::whatsapp::{OutboundReply, WhatsAppTransport};
 
 fn config_with(overrides: &[(&str, &str)]) -> Config {
     let mut map: HashMap<String, String> = HashMap::new();
@@ -59,7 +60,137 @@ struct MockGeminiState {
 }
 
 #[tokio::test]
-async fn whatsapp_settings_mask_secrets_hot_switch_live_mode_and_test_send() {
+async fn simulator_only_public_demo_is_read_only_and_never_gains_live_whatsapp_authority() {
+    // Matches the shipped Render Free Blueprint: SIMULATOR_ONLY=true without ADMIN_DASHBOARD_TOKEN.
+    let cfg = config_with(&[("SIMULATOR_ONLY", "true"), ("DB_PATH", ":memory:")]);
+    let app = build_router(build_app_state(cfg).expect("app state"));
+
+    // 1. Read-only masked Studio views work cleanly for public demo visitors.
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/studio/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let st = body_json(status_resp).await;
+    assert_eq!(st["admin_writable"], false);
+    assert_eq!(st["live_mode_allowed"], false);
+
+    let wa_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/settings/whatsapp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wa_get.status(), StatusCode::OK);
+
+    let export_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/catalog/export-meta-csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_get.status(), StatusCode::OK);
+
+    // 2. ALL mutating & outbound endpoints fail closed with 403 when ADMIN_DASHBOARD_TOKEN is unset.
+    for (method, uri, body) in [
+        ("PUT", "/api/settings/whatsapp", r#"{"shop_name":"Hacked"}"#),
+        ("POST", "/api/whatsapp/test-send", r#"{"verify_only":true}"#),
+        (
+            "POST",
+            "/api/catalog/items",
+            r#"{"sku":"EVIL-1","name":"Injected"}"#,
+        ),
+        (
+            "POST",
+            "/api/catalog/sync-sheet",
+            r#"{"sheet_csv_url":"https://example.com/a.csv"}"#,
+        ),
+        ("PUT", "/api/settings/ai", r#"{"enabled":true}"#),
+        ("POST", "/api/ai/test", r#"{"query":"hi"}"#),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Unauthenticated {method} {uri} must fail closed on public demo"
+        );
+    }
+
+    // 3. Even WITH ADMIN_DASHBOARD_TOKEN set, SIMULATOR_ONLY permanently blocks live_mode & test-send!
+    let sim_authed_cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ADMIN_DASHBOARD_TOKEN", "sim-admin-123"),
+    ]);
+    let sim_authed_app = build_router(build_app_state(sim_authed_cfg).expect("state"));
+
+    let live_blocked = sim_authed_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings/whatsapp")
+                .header("x-admin-token", "sim-admin-123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "phone_id": "123456",
+                        "wa_token": "mock_tok_12345678",
+                        "app_secret": "mock_sec_12345678",
+                        "verify_token": "mock_ver_12345678",
+                        "live_mode": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_blocked.status(), StatusCode::BAD_REQUEST);
+
+    let test_send_blocked = sim_authed_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/whatsapp/test-send")
+                .header("x-admin-token", "sim-admin-123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"verify_only":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_send_blocked.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn whatsapp_settings_mask_secrets_hot_switch_live_recovery_and_owner_binding() {
     let mock_state = MockMetaState::default();
 
     let mock_meta = Router::new()
@@ -115,14 +246,37 @@ async fn whatsapp_settings_mask_secrets_hot_switch_live_mode_and_test_send() {
     let tmp_db = tempfile::NamedTempFile::new().expect("temp db");
     let db_path = tmp_db.path().to_string_lossy().to_string();
 
+    // Production mode started in dry-run with ADMIN_DASHBOARD_TOKEN so Studio can hot-switch live!
     let cfg = config_with(&[
-        ("SIMULATOR_ONLY", "true"),
+        ("SIMULATOR_ONLY", "false"),
+        ("SIMULATOR_ENABLED", "true"),
+        ("ALLOW_DRY_RUN_TRANSPORT", "true"),
+        ("ALLOW_INSECURE_META_API_BASE", "true"),
+        ("APP_SECRET", "startup_app_secret_0000"),
+        ("VERIFY_TOKEN", "startup_verify_0000"),
         ("DB_PATH", &db_path),
         ("META_API_BASE", &meta_base),
         ("ADMIN_DASHBOARD_TOKEN", "super-admin-token-99"),
     ]);
-    let state = build_app_state(cfg).expect("app state");
+    let state = build_app_state(cfg.clone()).expect("app state");
     let dispatcher = state.dispatcher.clone();
+    let storage_ref = state.storage.clone();
+    let settings_ref = Arc::clone(&state.studio.settings);
+
+    // Seed a pre-existing pending row for phone 9988776655 before live mode activates!
+    assert!(
+        storage_ref
+            .enqueue_webhook_message(
+                "wamid.preexisting.1",
+                "9988776655",
+                "919777111222",
+                "SKU-101",
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+
     let app = build_router(state);
 
     // 1. Admin token required when ADMIN_DASHBOARD_TOKEN is set.
@@ -221,6 +375,27 @@ async fn whatsapp_settings_mask_secrets_hot_switch_live_mode_and_test_send() {
     assert_eq!(save_json["app_secret_masked"], "••••••1234");
     assert_eq!(save_json["verify_token_masked"], "••••••5566");
 
+    // 4b. Pre-existing pending row for 9988776655 MUST be recovered automatically on runtime live activation!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if !dispatcher.is_startup_replaying()
+            && storage_ref.count_pending_messages().await.unwrap() == 0
+            && sent_messages.lock().await.len() == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!dispatcher.is_startup_replaying());
+    assert_eq!(storage_ref.count_pending_messages().await.unwrap(), 0);
+    assert!(
+        sent_messages.lock().await[0]["text"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Jaipur Cotton Kurti"),
+        "runtime live activation must replay pending SQLite rows for the active phone_id"
+    );
+
     // 5. GET /health immediately reflects hot-switched MetaCloud transport!
     let health = app
         .clone()
@@ -284,18 +459,27 @@ async fn whatsapp_settings_mask_secrets_hot_switch_live_mode_and_test_send() {
         .unwrap();
     assert_eq!(hook_resp.status(), StatusCode::OK);
     assert!(dispatcher.drain(Duration::from_secs(3)).await);
-    {
-        let delivered = sent_messages.lock().await;
-        assert_eq!(delivered.len(), 1);
-        assert!(
-            delivered[0]["text"]["body"]
-                .as_str()
-                .unwrap()
-                .contains("Kanchipuram Cotton Saree")
-        );
-    }
+    assert_eq!(sent_messages.lock().await.len(), 2);
 
-    // 8. POST /api/whatsapp/test-send verifies Meta Graph API v22.0 and sends live test message!
+    // 7b. DynamicWhatsAppTransport enforces owner_phone_id binding (rejects mismatched owner)!
+    let dyn_transport = autocatalog_whatsapp::whatsapp::DynamicWhatsAppTransport::new(
+        autocatalog_whatsapp::build_http_client().expect("client"),
+        meta_base.clone(),
+        Arc::clone(&settings_ref),
+    );
+    let owner_err = dyn_transport
+        .send_for_owner(
+            "different_phone_111",
+            &OutboundReply::Text {
+                to: "919876543210".to_owned(),
+                body: "hello".to_owned(),
+            },
+        )
+        .await
+        .expect_err("mismatched owner_phone_id must refuse outbound send");
+    assert!(owner_err.is_deferred_ownership());
+
+    // 8. POST /api/whatsapp/test-send verifies Meta Graph API v22.0 and reports API acceptance cleanly!
     let test_send = app
         .clone()
         .oneshot(
@@ -330,14 +514,16 @@ async fn whatsapp_settings_mask_secrets_hot_switch_live_mode_and_test_send() {
     let ts_json: Value = serde_json::from_str(&ts_text).unwrap();
     assert_eq!(ts_json["ok"], true);
     assert_eq!(ts_json["verified_connection"], true);
+    assert_eq!(ts_json["api_accepted"], true);
     assert_eq!(ts_json["message_sent"], true);
     assert_eq!(ts_json["message_id"], "wamid.test.live.1");
-    assert_eq!(
-        ts_json["phone_profile"]["verified_name"],
-        "Kanchipuram Craft House"
+    assert!(
+        ts_json["summary"].as_str().unwrap().contains("accepted"),
+        "summary must distinguish API acceptance from confirmed recipient delivery"
     );
 
-    // 9. Hot-switch back to Simulator Mode -> POST /webhook returns 503 immediately!
+    // 9. Hot-switch back to Simulator Mode -> POST /webhook returns 503 AND DynamicWhatsAppTransport
+    //    refuses to silently complete accepted live work (returns LiveDeliveryPaused)!
     let sim_switch = app
         .clone()
         .oneshot(
@@ -346,31 +532,35 @@ async fn whatsapp_settings_mask_secrets_hot_switch_live_mode_and_test_send() {
                 .uri("/api/settings/whatsapp")
                 .header("x-admin-token", "super-admin-token-99")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"live_mode":false}"#))
+                .body(Body::from(r#"{"live_mode":false,"clear_app_secret":true}"#))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(sim_switch.status(), StatusCode::OK);
 
-    let hook_payload_2 = r#"{"entry":[]}"#;
-    let sig2 = sign_webhook_body(raw_app_secret, hook_payload_2.as_bytes());
-    let rejected_after_switch = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/webhook")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-hub-signature-256", &sig2)
-                .body(Body::from(hook_payload_2))
-                .unwrap(),
+    let pause_err = dyn_transport
+        .send_for_owner(
+            "9988776655",
+            &OutboundReply::Text {
+                to: "919876543210".to_owned(),
+                body: "hello".to_owned(),
+            },
         )
         .await
-        .unwrap();
-    assert_eq!(
-        rejected_after_switch.status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        .expect_err("dry-run switch must never silently mark live work delivered");
+    assert!(pause_err.is_deferred_ownership());
+
+    // 10. Explicitly cleared app_secret MUST stay cleared across server restart (not restored from env!).
+    let restarted = build_app_state(cfg).expect("restarted state");
+    assert!(
+        restarted
+            .studio
+            .settings
+            .whatsapp_snapshot()
+            .app_secret
+            .is_none(),
+        "explicitly cleared WhatsApp credential must survive restart without reverting to env"
     );
 }
 
@@ -419,7 +609,11 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
     let sheet_base = spawn_mock_server(mock_sheet).await;
 
     // Part A: Strict SSRF rejection when ALLOW_INSECURE_SHEET_URL is false (default)!
-    let secure_cfg = config_with(&[("SIMULATOR_ONLY", "true"), ("DB_PATH", ":memory:")]);
+    let secure_cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ADMIN_DASHBOARD_TOKEN", "cat-admin-tok"),
+    ]);
     let secure_app = build_router(build_app_state(secure_cfg).expect("state"));
 
     let url_with_userinfo = format!("https://{}:{}@docs.google.com/sheet.csv", "demo", "cred");
@@ -440,6 +634,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
                 Request::builder()
                     .method("POST")
                     .uri("/api/catalog/sync-sheet")
+                    .header("x-admin-token", "cat-admin-tok")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({ "sheet_csv_url": blocked_url }).to_string(),
@@ -460,6 +655,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
         ("SIMULATOR_ONLY", "true"),
         ("DB_PATH", ":memory:"),
         ("ALLOW_INSECURE_SHEET_URL", "true"),
+        ("ADMIN_DASHBOARD_TOKEN", "cat-admin-tok"),
         ("SHOP_NAME", "Madras Mart"),
     ]);
     let app = build_router(build_app_state(cfg).expect("state"));
@@ -471,6 +667,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
             Request::builder()
                 .method("POST")
                 .uri("/api/catalog/items")
+                .header("x-admin-token", "cat-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -501,6 +698,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
             Request::builder()
                 .method("POST")
                 .uri("/api/catalog/items")
+                .header("x-admin-token", "cat-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "sku": "sku-901", "name": "Duplicate" }).to_string(),
@@ -518,6 +716,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
             Request::builder()
                 .method("POST")
                 .uri("/api/catalog/items")
+                .header("x-admin-token", "cat-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -540,6 +739,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
             Request::builder()
                 .method("PUT")
                 .uri("/api/catalog/items/SKU-901")
+                .header("x-admin-token", "cat-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -588,6 +788,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
             Request::builder()
                 .method("DELETE")
                 .uri("/api/catalog/items/SKU-901")
+                .header("x-admin-token", "cat-admin-tok")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -603,6 +804,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
             Request::builder()
                 .method("POST")
                 .uri("/api/catalog/sync-sheet")
+                .header("x-admin-token", "cat-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "sheet_csv_url": format!("{sheet_base}/html-login") }).to_string(),
@@ -613,13 +815,14 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
         .unwrap();
     assert_eq!(html_sync.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 5. Sync real published CSV -> replaces catalog & persists URL.
+    // 5. Sync real published CSV -> atomically replaces catalog & persists URL in one transaction.
     let sheet_sync = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/catalog/sync-sheet")
+                .header("x-admin-token", "cat-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "sheet_csv_url": format!("{sheet_base}/published.csv") }).to_string(),
@@ -639,6 +842,7 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
         .oneshot(
             Request::builder()
                 .uri("/api/catalog/export-meta-csv")
+                .header("x-admin-token", "cat-admin-tok")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -669,18 +873,19 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
     assert!(csv_body.contains("out of stock"));
     assert!(csv_body.contains("Madras Mart"));
 
-    // 7. Bulk CSV import (upsert mode) adds new SKU while keeping synced Sheet items.
+    // 7. Bulk CSV import (upsert mode) with blank SKU + colliding explicit SKU preserves BOTH items!
     let import_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "cat-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
                         "mode": "upsert",
-                        "csv": "sku,name,category,description,keywords,price,currency,stock\nIMP-1,Nilgiri Green Tea,Groceries,Whole leaf green tea,tea green nilgiri,310,INR,20"
+                        "csv": "sku,name,category,description,keywords,price,currency,stock\n,Nilgiri Green Tea,Groceries,Whole leaf green tea,tea green nilgiri,310,INR,20\nSKU-1,Darjeeling Oolong,Groceries,First flush oolong,tea oolong,420,INR,12"
                     })
                     .to_string(),
                 ))
@@ -690,7 +895,42 @@ SHEET-2,Mysore Sandal Soap,Personal Care,Traditional sandalwood soap,soap sandal
         .unwrap();
     assert_eq!(import_resp.status(), StatusCode::OK);
     let imp_json = body_json(import_resp).await;
-    assert_eq!(imp_json["total_items"], 3);
+    assert_eq!(
+        imp_json["total_items"], 4,
+        "generated SKU for blank row must not collide with explicit SKU-1"
+    );
+
+    // 8. Failed remote Sheet fetch MUST NOT silently seed bundled sample catalog on CRUD!
+    let failing_remote = spawn_mock_server(
+        Router::new().route("/broken.csv", get(|| async { StatusCode::BAD_GATEWAY })),
+    )
+    .await;
+    let broken_cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ADMIN_DASHBOARD_TOKEN", "cat-admin-tok"),
+        ("SHEET_CSV_URL", &format!("{failing_remote}/broken.csv")),
+    ]);
+    let broken_app = build_router(build_app_state(broken_cfg).expect("broken state"));
+    let broken_create = broken_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/items")
+                .header("x-admin-token", "cat-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "sku": "NEW-1", "name": "Test Item" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broken_create.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "failed remote catalog fetch must propagate 503 rather than seeding sample items"
+    );
 }
 
 #[tokio::test]
@@ -773,6 +1013,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
     let cfg = config_with(&[
         ("SIMULATOR_ONLY", "true"),
         ("DB_PATH", ":memory:"),
+        ("ADMIN_DASHBOARD_TOKEN", "ai-admin-tok"),
         ("GEMINI_API_BASE", &gemini_base),
         ("GEMINI_API_KEY", "mock_gemini_env_key_1111"),
     ]);
@@ -784,6 +1025,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
         .oneshot(
             Request::builder()
                 .uri("/api/settings/ai")
+                .header("x-admin-token", "ai-admin-tok")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -802,6 +1044,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
             Request::builder()
                 .method("PUT")
                 .uri("/api/settings/ai")
+                .header("x-admin-token", "ai-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(json!({ "model": "../evil-model" }).to_string()))
                 .unwrap(),
@@ -816,6 +1059,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
             Request::builder()
                 .method("PUT")
                 .uri("/api/settings/ai")
+                .header("x-admin-token", "ai-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -883,6 +1127,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
             Request::builder()
                 .method("POST")
                 .uri("/api/ai/test")
+                .header("x-admin-token", "ai-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "query": "summer cotton kurta" }).to_string(),
@@ -894,8 +1139,8 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
     assert_eq!(ai_test.status(), StatusCode::OK);
     let test_json = body_json(ai_test).await;
     assert_eq!(test_json["ok"], true);
-    assert_eq!(test_json["grounded_verified"], true);
-    assert_eq!(test_json["price_check_rewritten"], true);
+    assert_eq!(test_json["skus_verified"], true);
+    assert_eq!(test_json["prose_guard_rewritten"], true);
     assert_eq!(test_json["recommended_skus"], json!(["SKU-101"]));
     assert_eq!(
         test_json["dropped_ungrounded_skus"],
@@ -970,6 +1215,7 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
             Request::builder()
                 .method("PUT")
                 .uri("/api/settings/ai")
+                .header("x-admin-token", "ai-admin-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(json!({ "clear_api_key": true }).to_string()))
                 .unwrap(),

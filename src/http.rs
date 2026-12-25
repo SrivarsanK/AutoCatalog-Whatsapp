@@ -560,10 +560,12 @@ impl WebhookDispatcher {
                 }
 
                 let mut halt_reason: Option<HaltedReason> = None;
+                let mut defer_worker_exit = false;
                 if let Ok(_permit) = Arc::clone(&dispatcher.semaphore).acquire_owned().await {
                     let outcome = dispatcher
                         .bot
-                        .handle_message_with_context(
+                        .handle_message_for_owner(
+                            Some(&msg.owner_phone_id),
                             &msg.sender,
                             &msg.text,
                             dispatcher.transport.as_ref(),
@@ -576,6 +578,14 @@ impl WebhookDispatcher {
                         dispatcher.record_recovered_send(&msg.sender, Instant::now(), recovery_gap);
                     }
                     match outcome.disposition {
+                        DeliveryDisposition::DeferredForOwner => {
+                            tracing::warn!(
+                                message_id = %msg.message_id,
+                                owner_phone_id = %msg.owner_phone_id,
+                                "Live delivery paused or business phone_id changed; preserving pending row in SQLite for future owner recovery"
+                            );
+                            defer_worker_exit = true;
+                        }
                         DeliveryDisposition::Delivered => {
                             if !dispatcher
                                 .mark_finished_with_retries(&msg.message_id, false)
@@ -638,6 +648,22 @@ impl WebhookDispatcher {
                             }
                         }
                     }
+                }
+
+                if defer_worker_exit {
+                    let mut dropped = 1usize;
+                    {
+                        let mut queues = dispatcher
+                            .sender_queues
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        queues.remove(&sender);
+                        while rx.try_recv().is_ok() {
+                            dropped += 1;
+                        }
+                    }
+                    dispatcher.finish_in_flight(dropped);
+                    break;
                 }
 
                 if let Some(reason) = halt_reason {
@@ -1051,26 +1077,36 @@ impl WebhookDispatcher {
         res
     }
 
-    /// Validate unowned legacy rows fail-closed, then kick off bounded chunked startup replay in
-    /// the background so HTTP `/health` serves immediately without loading the full backlog upfront.
-    /// Keeps live intake fenced and retries with backoff if a chunk read fails, only releasing the
-    /// intake fence once the entire backlog has been handed off cleanly.
-    pub async fn start_background_recovery(
+    /// Validate unowned legacy rows fail-closed and raise the intake replay fence BEFORE
+    /// runtime live mode is published, returning how many owned pending rows require recovery.
+    pub async fn prepare_live_recovery_fence(
         &self,
         phone_id: &str,
     ) -> Result<usize, crate::storage::StorageError> {
         self.storage
             .check_unowned_pending_messages(phone_id)
             .await?;
-        let initial_pending = self.storage.count_owned_pending_messages(phone_id).await?;
-        if initial_pending == 0 {
-            return Ok(0);
+        let pending = self.storage.count_owned_pending_messages(phone_id).await?;
+        if pending > 0 {
+            self.startup_recovery_error.store(false, Ordering::SeqCst);
+            self.startup_replaying.store(true, Ordering::SeqCst);
         }
+        Ok(pending)
+    }
 
+    /// Release an unused recovery fence if persisting live-mode activation failed before publish.
+    pub fn abort_recovery_fence(&self) {
+        self.startup_replaying.store(false, Ordering::SeqCst);
+        self.startup_replay_done.notify_waiters();
+    }
+
+    /// Spawn bounded chunked recovery for a previously fenced `phone_id`, keeping live webhook
+    /// intake fenced (`503 Retry-After: 5`) until every pre-existing pending row is handed off.
+    pub fn spawn_fenced_recovery(&self, phone_id: &str, initial_pending: usize) {
         tracing::info!(
             pending_count = initial_pending,
             chunk_size = STARTUP_REPLAY_CHUNK_SIZE,
-            "Starting bounded background startup recovery for pending SQLite webhook messages"
+            "Starting bounded background recovery for pending SQLite webhook messages"
         );
         self.startup_recovery_error.store(false, Ordering::SeqCst);
         self.startup_replaying.store(true, Ordering::SeqCst);
@@ -1101,6 +1137,21 @@ impl WebhookDispatcher {
                 }
             }
         });
+    }
+
+    /// Validate unowned legacy rows fail-closed, then kick off bounded chunked startup replay in
+    /// the background so HTTP `/health` serves immediately without loading the full backlog upfront.
+    /// Keeps live intake fenced and retries with backoff if a chunk read fails, only releasing the
+    /// intake fence once the entire backlog has been handed off cleanly.
+    pub async fn start_background_recovery(
+        &self,
+        phone_id: &str,
+    ) -> Result<usize, crate::storage::StorageError> {
+        let initial_pending = self.prepare_live_recovery_fence(phone_id).await?;
+        if initial_pending == 0 {
+            return Ok(0);
+        }
+        self.spawn_fenced_recovery(phone_id, initial_pending);
         Ok(initial_pending)
     }
 

@@ -42,6 +42,13 @@
       </form>
     </section>
 
+    <section id="demoReadOnlyBar" class="auth-banner hidden" aria-label="Public demo read-only notice">
+      <div class="auth-banner-copy">
+        <strong>Public Demo Mode (Read-Only Control Plane)</strong>
+        <span>Explore all 4 tabs, export Meta CSV, and preview catalog edits in your local Chat Simulator. Set <code>ADMIN_DASHBOARD_TOKEN</code> (and <code>SIMULATOR_ONLY=false</code> for live WhatsApp) on your own deployment to persist changes.</span>
+      </div>
+    </section>
+
     <nav class="studio-nav" role="tablist" aria-label="Studio workspaces">
       <button type="button" class="studio-tab active" data-studio-tab="simulator" role="tab" aria-selected="true" aria-controls="panelSimulator">
         <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -542,6 +549,7 @@
               <div class="field">
                 <label for="aiMaxRecsSelect">Max Products per Reply</label>
                 <select id="aiMaxRecsSelect">
+                  <option value="1">1 item</option>
                   <option value="2">2 items</option>
                   <option value="3">3 items</option>
                   <option value="4" selected>4 items</option>

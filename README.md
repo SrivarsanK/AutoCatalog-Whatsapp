@@ -106,7 +106,7 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 | `SHOP_NAME` | No | `AutoCatalog Store` | Store title shown in the simulator |
 | `SUPPORT_CONTACT` | No | - | Optional support phone/email shown in localized fallback error messages |
 | `ADMIN_PHONE` | No | - | WhatsApp number for rate-limited (1/min/type) system error alerts |
-| `ADMIN_DASHBOARD_TOKEN` | Prod Studio | - | Optional bearer / `X-Admin-Token` secret protecting Studio admin APIs (required in production mode when `SIMULATOR_ENABLED=true`) |
+| `ADMIN_DASHBOARD_TOKEN` | Studio Writes | - | Bearer / `X-Admin-Token` secret required for all Studio control-plane writes, live hot-switches, Sheet sync, and test actions (unauthenticated `SIMULATOR_ONLY=true` deployments stay strictly read-only) |
 | `GEMINI_API_KEY` | No | - | Optional Google Gemini API key for multilingual grounded AI sales recommendations (can also be configured in the AI Assistant tab) |
 | `GEMINI_MODEL` | No | `gemini-2.5-flash` | Allowlisted Gemini model (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`) |
 | `DB_PATH` | No | `autocatalog.db` | SQLite path for hashed language preferences, merchant settings, SQLite catalog items, and `message.id` deduplication |
