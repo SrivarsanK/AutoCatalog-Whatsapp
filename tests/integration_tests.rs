@@ -448,6 +448,7 @@ fn config_fails_closed_on_secrets_transport_and_http_meta_base() {
 
     let sim_ok = test_config_with(&[("SIMULATOR_ONLY", "true")]).expect("simulator_only allowed");
     assert_eq!(sim_ok.run_mode, RunMode::SimulatorOnly);
+    assert!(sim_ok.simulator_enabled);
     assert!(sim_ok.app_secret.is_none());
 
     let prod_ok = test_config_with(&[
@@ -457,6 +458,10 @@ fn config_fails_closed_on_secrets_transport_and_http_meta_base() {
         ("PHONE_ID", "100200300"),
     ])
     .expect("prod config valid");
+    assert!(
+        !prod_ok.simulator_enabled,
+        "SIMULATOR_ENABLED must default to false in production mode"
+    );
     let dbg = format!("{prod_ok:?}");
     assert!(!dbg.contains("super-secret"));
     assert!(!dbg.contains("verify-tok"));
@@ -1883,8 +1888,30 @@ async fn idless_messages_persist_in_fifo_order_and_worker_replacement_preserves_
         )
         .expect("create fail_upd2 trigger");
 
-    // per_minute(60) has burst=60 and recovery_gap=1000ms: even after ~500ms of completion retries,
-    // ~500ms of interval remains, so ONLY persisted last_recovered_sends prevents an immediate burst!
+    // per_minute(60) has burst=60 and recovery_gap=1000ms: measure send-to-send timestamps
+    // directly on a custom transport so retry overhead cannot mask a missing spacing sleep!
+    #[derive(Clone, Default)]
+    struct TimestampedTransport {
+        sent_at: Arc<std::sync::Mutex<Vec<Instant>>>,
+    }
+    impl WhatsAppTransport for TimestampedTransport {
+        fn send<'a>(
+            &'a self,
+            _reply: &'a OutboundReply,
+        ) -> autocatalog_whatsapp::whatsapp::BoxFuture<
+            'a,
+            Result<(), autocatalog_whatsapp::whatsapp::TransportError>,
+        > {
+            Box::pin(async move {
+                self.sent_at
+                    .lock()
+                    .expect("timestamps lock")
+                    .push(Instant::now());
+                Ok(())
+            })
+        }
+    }
+
     let bot2 = Arc::new(BotEngine::new(
         Arc::new(CatalogStore::bundled(300)),
         storage2.clone(),
@@ -1893,16 +1920,15 @@ async fn idless_messages_persist_in_fifo_order_and_worker_replacement_preserves_
         ReplyMode::TextCard,
         None,
     ));
-    let transport2 = Arc::new(MemoryTransport::new());
+    let transport2 = Arc::new(TimestampedTransport::default());
     let dispatcher2 = WebhookDispatcher::new(bot2, storage2.clone(), transport2.clone(), 4)
         .with_recovery_retry_base(Duration::from_millis(15));
 
-    let first_start = Instant::now();
     assert_eq!(dispatcher2.resume_pending("phone_rep").await.unwrap(), 2);
     // Wait until msg 1 sends and halts (fail_upd2 blocks its completion after ~500ms retries).
     assert!(dispatcher2.drain(Duration::from_secs(3)).await);
     assert_eq!(dispatcher2.halted_sender_count(), 1);
-    assert_eq!(transport2.snapshot().len(), 1);
+    assert_eq!(transport2.sent_at.lock().expect("ts").len(), 1);
 
     // Restore DB immediately -> replacement worker for msg 2 MUST wait the remaining ~500ms!
     control2
@@ -1912,18 +1938,140 @@ async fn idless_messages_persist_in_fifo_order_and_worker_replacement_preserves_
     while Instant::now() < deadline2 {
         if dispatcher2.halted_sender_count() == 0
             && storage2.count_pending_messages().await.unwrap() == 0
-            && transport2.snapshot().len() == 2
+            && transport2.sent_at.lock().expect("ts").len() == 2
         {
             break;
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert_eq!(transport2.take_replies().len(), 2);
+    let timestamps = transport2.sent_at.lock().expect("ts").clone();
+    assert_eq!(timestamps.len(), 2);
+    let reply_gap = timestamps[1].duration_since(timestamps[0]);
     assert!(
-        first_start.elapsed() >= Duration::from_millis(950),
-        "replacement worker must honor persisted 1000ms recovery interval even with burst=60"
+        reply_gap >= Duration::from_millis(950),
+        "replacement worker must enforce >=1000ms gap between recovered replies directly (observed {reply_gap:?})"
     );
 
     dispatcher.shutdown_recovery();
     dispatcher2.shutdown_recovery();
+}
+
+#[tokio::test]
+async fn failed_deliveries_and_foreign_phone_pending_rows_surface_on_health() {
+    struct AlwaysFailTransport;
+    impl WhatsAppTransport for AlwaysFailTransport {
+        fn send<'a>(
+            &'a self,
+            _reply: &'a OutboundReply,
+        ) -> autocatalog_whatsapp::whatsapp::BoxFuture<
+            'a,
+            Result<(), autocatalog_whatsapp::whatsapp::TransportError>,
+        > {
+            Box::pin(async move {
+                Err(autocatalog_whatsapp::whatsapp::TransportError::Network(
+                    "simulated meta outage".to_owned(),
+                ))
+            })
+        }
+    }
+
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    // Seed a pending message belonging to an outgoing old PHONE_ID.
+    assert!(
+        storage
+            .enqueue_webhook_message("wamid.old.1", "old_phone_id", "919111222333", "hi", 86_400)
+            .await
+            .unwrap()
+    );
+
+    let cfg = test_config_with(&[
+        ("APP_SECRET", "s"),
+        ("VERIFY_TOKEN", "v"),
+        ("WA_TOKEN", "w"),
+        ("PHONE_ID", "new_phone_id"),
+        ("DB_PATH", ":memory:"),
+    ])
+    .expect("config");
+
+    let catalog = Arc::new(CatalogStore::bundled(300));
+    let bot = Arc::new(BotEngine::new(
+        Arc::clone(&catalog),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(50),
+        ReplyMode::TextCard,
+        None,
+    ));
+    let dispatcher = WebhookDispatcher::new(
+        Arc::clone(&bot),
+        storage.clone(),
+        Arc::new(AlwaysFailTransport),
+        4,
+    );
+
+    // Enqueue a message for new_phone_id whose primary + fallback delivery both fail -> status='failed'!
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.faildeliv.1".to_owned()),
+                "new_phone_id",
+                "919444555666".to_owned(),
+                "hi".to_owned(),
+                86_400,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert_eq!(storage.count_failed_messages().await.unwrap(), 1);
+    assert_eq!(
+        storage
+            .count_foreign_pending_messages("new_phone_id")
+            .await
+            .unwrap(),
+        1
+    );
+
+    let state = AppState {
+        config: Arc::new(cfg),
+        bot: Arc::clone(&bot),
+        simulator_bot: bot,
+        catalog,
+        storage,
+        transport_kind: TransportKind::MetaCloud,
+        dispatcher,
+        webhook_ingress_limiter: KeyedLimiter::per_minute(600),
+        webhook_auth_fail_limiter: FailurePenaltyLimiter::per_minute(30),
+        webhook_ingress_semaphore: Arc::new(Semaphore::new(64)),
+        simulator_limiter: KeyedLimiter::per_minute(60),
+        simulator_global_limiter: KeyedLimiter::per_minute(300),
+        started_at: Instant::now(),
+    };
+    let app = build_router(state);
+
+    // 1. Default production mode keeps `/` and `/api/catalog` unmounted (404).
+    let root_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::NOT_FOUND);
+
+    // 2. GET /health reports degraded (503) because foreign_pending_messages == 1, and exposes failed_messages == 1.
+    let health_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let h_json: Value =
+        serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(h_json["status"], "degraded");
+    assert_eq!(h_json["inbox"]["foreign_pending_messages"], 1);
+    assert_eq!(h_json["inbox"]["failed_messages"], 1);
 }

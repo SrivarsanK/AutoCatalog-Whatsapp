@@ -54,13 +54,85 @@ struct QueuedMessage {
     context: DispatchContext,
 }
 
+struct RecoveryTimestampStore {
+    per_sender: HashMap<String, Instant>,
+    /// Conservative upper bound of timestamps evicted while still within `recovery_gap`,
+    /// preserving recovery spacing under map capacity exhaustion while keeping memory bounded.
+    evicted_watermark: Option<Instant>,
+    max_entries: usize,
+}
+
+impl RecoveryTimestampStore {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            per_sender: HashMap::new(),
+            evicted_watermark: None,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&self, sender: &str, retention: Duration) -> Option<Instant> {
+        if let Some(&ts) = self.per_sender.get(sender)
+            && ts.elapsed() < retention
+        {
+            return Some(ts);
+        }
+        self.evicted_watermark.filter(|wm| wm.elapsed() < retention)
+    }
+
+    fn record(&mut self, sender: &str, at: Instant, retention: Duration) {
+        if self
+            .evicted_watermark
+            .is_some_and(|wm| wm.elapsed() >= retention)
+        {
+            self.evicted_watermark = None;
+        }
+        if self.per_sender.len() >= self.max_entries && !self.per_sender.contains_key(sender) {
+            self.per_sender.retain(|_, ts| ts.elapsed() < retention);
+            if self.per_sender.len() >= self.max_entries
+                && let Some((oldest_key, oldest_ts)) = self
+                    .per_sender
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, ts)| (k.clone(), *ts))
+            {
+                self.per_sender.remove(&oldest_key);
+                if oldest_ts.elapsed() < retention {
+                    self.evicted_watermark = Some(match self.evicted_watermark {
+                        Some(prev) => prev.max(oldest_ts),
+                        None => oldest_ts,
+                    });
+                }
+            }
+        }
+        self.per_sender.insert(sender.to_owned(), at);
+    }
+
+    fn prune_expired(&mut self, sender: &str, retention: Duration) {
+        if self
+            .per_sender
+            .get(sender)
+            .is_some_and(|ts| ts.elapsed() >= retention)
+        {
+            self.per_sender.remove(sender);
+        }
+        if self
+            .evicted_watermark
+            .is_some_and(|wm| wm.elapsed() >= retention)
+        {
+            self.evicted_watermark = None;
+        }
+    }
+}
+
 /// Ordered per-sender webhook dispatcher with cross-sender bounded concurrency,
-/// durable SQLite `pending -> completed` recovery, in-process self-healing after
+/// durable SQLite `pending -> completed|failed` recovery, in-process self-healing after
 /// transient completion-write failures, and graceful shutdown draining.
 ///
 /// Inbox contract: every accepted message (including ID-less payloads via a durable surrogate ID)
 /// is committed to SQLite before dispatch inside a cancel-safe task independent of the HTTP
-/// request lifetime, and is marked `completed` and cleared once handling finishes.
+/// request lifetime, and is marked `completed` (or `failed` when both reply and fallback fail)
+/// with payload columns cleared once handling finishes.
 #[derive(Clone)]
 pub struct WebhookDispatcher {
     bot: Arc<BotEngine>,
@@ -70,7 +142,7 @@ pub struct WebhookDispatcher {
     sender_queues: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedMessage>>>>,
     sender_intake_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     halted_senders: Arc<StdMutex<HashSet<String>>>,
-    last_recovered_sends: Arc<StdMutex<HashMap<String, Instant>>>,
+    last_recovered_sends: Arc<StdMutex<RecoveryTimestampStore>>,
     recovery_notify: Arc<Notify>,
     recovery_retry_base: Duration,
     instance_nonce: Arc<str>,
@@ -100,7 +172,9 @@ impl WebhookDispatcher {
             sender_queues: Arc::new(StdMutex::new(HashMap::new())),
             sender_intake_locks: Arc::new(StdMutex::new(HashMap::new())),
             halted_senders: Arc::new(StdMutex::new(HashSet::new())),
-            last_recovered_sends: Arc::new(StdMutex::new(HashMap::new())),
+            last_recovered_sends: Arc::new(StdMutex::new(RecoveryTimestampStore::new(
+                MAX_TRACKED_RECOVERY_TIMESTAMPS,
+            ))),
             recovery_notify: Arc::new(Notify::new()),
             recovery_retry_base: DEFAULT_RECOVERY_RETRY_BASE,
             instance_nonce,
@@ -136,42 +210,25 @@ impl WebhookDispatcher {
         format!("surrogate.{}.{seq}", self.instance_nonce)
     }
 
-    fn last_recovered_send(&self, sender: &str) -> Option<Instant> {
+    fn last_recovered_send(&self, sender: &str, retention: Duration) -> Option<Instant> {
         self.last_recovered_sends
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(sender)
-            .copied()
+            .get(sender, retention)
     }
 
     fn record_recovered_send(&self, sender: &str, at: Instant, retention: Duration) {
-        let mut map = self
-            .last_recovered_sends
+        self.last_recovered_sends
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if map.len() >= MAX_TRACKED_RECOVERY_TIMESTAMPS {
-            map.retain(|_, ts| ts.elapsed() < retention);
-            if map.len() >= MAX_TRACKED_RECOVERY_TIMESTAMPS
-                && !map.contains_key(sender)
-                && let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, ts)| **ts)
-                    .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
-            }
-        }
-        map.insert(sender.to_owned(), at);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(sender, at, retention);
     }
 
     fn prune_expired_recovered_send(&self, sender: &str, retention: Duration) {
-        let mut map = self
-            .last_recovered_sends
+        self.last_recovered_sends
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if map.get(sender).is_some_and(|ts| ts.elapsed() >= retention) {
-            map.remove(sender);
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prune_expired(sender, retention);
     }
 
     fn get_sender_intake_lock(&self, sender: &str) -> Arc<AsyncMutex<()>> {
@@ -355,7 +412,7 @@ impl WebhookDispatcher {
                 // limiter BEFORE acquiring a worker permit so recovery and live traffic share one
                 // sender quota without starving other senders.
                 if msg.context == DispatchContext::Recovered {
-                    let prev_send = dispatcher.last_recovered_send(&msg.sender);
+                    let prev_send = dispatcher.last_recovered_send(&msg.sender, recovery_gap);
                     let cancelled = tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => true,
@@ -385,8 +442,9 @@ impl WebhookDispatcher {
                 }
 
                 let mut completion_failed = false;
+                let mut delivery_failed = false;
                 if let Ok(_permit) = Arc::clone(&dispatcher.semaphore).acquire_owned().await {
-                    let _ = dispatcher
+                    let outcome = dispatcher
                         .bot
                         .handle_message_with_context(
                             &msg.sender,
@@ -397,11 +455,12 @@ impl WebhookDispatcher {
                             msg.context,
                         )
                         .await;
+                    delivery_failed = outcome.delivery_failed;
                     if msg.context == DispatchContext::Recovered {
                         dispatcher.record_recovered_send(&msg.sender, Instant::now(), recovery_gap);
                     }
                     if !dispatcher
-                        .mark_completed_with_retries(&msg.message_id)
+                        .mark_finished_with_retries(&msg.message_id, delivery_failed)
                         .await
                     {
                         completion_failed = true;
@@ -441,6 +500,7 @@ impl WebhookDispatcher {
                                     owner_phone_id,
                                     halted_sender,
                                     blocked_msg_id,
+                                    delivery_failed,
                                 )
                                 .await;
                         });
@@ -458,6 +518,7 @@ impl WebhookDispatcher {
         owner_phone_id: String,
         sender: String,
         blocked_msg_id: String,
+        blocked_delivery_failed: bool,
     ) {
         let mut backoff = self.recovery_retry_base;
         let mut completion_persisted = false;
@@ -476,7 +537,11 @@ impl WebhookDispatcher {
             }
 
             if !completion_persisted {
-                match self.storage.mark_message_completed(&blocked_msg_id).await {
+                match self
+                    .storage
+                    .mark_message_finished(&blocked_msg_id, blocked_delivery_failed)
+                    .await
+                {
                     Ok(()) => {
                         completion_persisted = true;
                         backoff = self.recovery_retry_base;
@@ -559,23 +624,27 @@ impl WebhookDispatcher {
         }
     }
 
-    async fn mark_completed_with_retries(&self, message_id: &str) -> bool {
+    async fn mark_finished_with_retries(&self, message_id: &str, delivery_failed: bool) -> bool {
         for (idx, delay_ms) in COMPLETION_RETRY_BACKOFFS_MS.iter().enumerate() {
-            match self.storage.mark_message_completed(message_id).await {
+            match self
+                .storage
+                .mark_message_finished(message_id, delivery_failed)
+                .await
+            {
                 Ok(()) => return true,
                 Err(err) => {
                     tracing::error!(
                         message_id = %message_id,
                         attempt = idx + 1,
                         error = %err,
-                        "Failed to mark webhook message completed in SQLite"
+                        "Failed to record webhook message completion status in SQLite"
                     );
                     tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
                 }
             }
         }
         self.storage
-            .mark_message_completed(message_id)
+            .mark_message_finished(message_id, delivery_failed)
             .await
             .is_ok()
     }
@@ -769,6 +838,8 @@ pub fn sign_webhook_body(secret: &str, raw_body: &[u8]) -> String {
 struct WebhookInboxHealth {
     halted_senders: usize,
     pending_messages: Option<usize>,
+    foreign_pending_messages: Option<usize>,
+    failed_messages: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -787,11 +858,24 @@ async fn health_handler(State(state): State<AppState>) -> Response {
     let catalog = state.catalog.health_snapshot().await;
     let halted_senders = state.dispatcher.halted_sender_count();
     let pending_messages = state.storage.count_pending_messages().await.ok();
+    let foreign_pending_messages = if state.transport_kind == TransportKind::MetaCloud
+        && let Some(active_phone_id) = state.config.phone_id.as_deref()
+    {
+        state
+            .storage
+            .count_foreign_pending_messages(active_phone_id)
+            .await
+            .ok()
+    } else {
+        Some(0)
+    };
+    let failed_messages = state.storage.count_failed_messages().await.ok();
     let degraded = (state.config.run_mode == RunMode::Production
         && state.transport_kind == TransportKind::DryRun
         && !state.config.allow_dry_run_transport)
         || halted_senders > 0
-        || pending_messages.is_none();
+        || pending_messages.is_none()
+        || foreign_pending_messages.is_none_or(|n| n > 0);
 
     let status_code = if degraded {
         StatusCode::SERVICE_UNAVAILABLE
@@ -811,6 +895,8 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             inbox: WebhookInboxHealth {
                 halted_senders,
                 pending_messages,
+                foreign_pending_messages,
+                failed_messages,
             },
             catalog,
         }),
@@ -1045,6 +1131,7 @@ async fn receive_webhook_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
 
+    state.webhook_auth_fail_limiter.record_verified(&client_ip);
     drop(_ingress_permit);
 
     // Refuse live webhook intake before persisting to SQLite when transport cannot deliver
@@ -1472,6 +1559,25 @@ mod tests {
                 .lock()
                 .expect("intake lock map")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn recovery_timestamp_store_preserves_pacing_on_eviction() {
+        let mut store = RecoveryTimestampStore::new(1);
+        let retention = Duration::from_secs(60);
+        let t1 = Instant::now();
+        store.record("sender_a", t1, retention);
+        let t2 = Instant::now();
+        store.record("sender_b", t2, retention);
+
+        // Even though sender_a was evicted to enforce capacity=1, get("sender_a") falls back
+        // conservatively to the unexpired watermark instead of returning None!
+        assert!(store.per_sender.len() <= 1);
+        assert!(store.get("sender_b", retention).is_some());
+        assert!(
+            store.get("sender_a", retention).is_some(),
+            "evicted active sender must retain conservative recovery pacing watermark"
         );
     }
 }

@@ -30,6 +30,8 @@ pub struct BotOutcome {
     pub matched_count: usize,
     pub catalog_count: usize,
     pub error: Option<String>,
+    /// True when both the primary reply and the localized error fallback failed to deliver.
+    pub delivery_failed: bool,
 }
 
 /// Core AutoCatalog message router shared identically across live Meta webhooks,
@@ -125,6 +127,7 @@ impl BotEngine {
                 matched_count: 0,
                 catalog_count: 0,
                 error: None,
+                delivery_failed: false,
             };
         }
 
@@ -151,7 +154,8 @@ impl BotEngine {
                 tracing::error!(error = %msg, "Failed to persist user language preference");
                 self.notify_admin_if_live(context, "StorageError", &msg, transport)
                     .await;
-                self.send_localized_error(sender, current_lang, transport)
+                let fallback_sent = self
+                    .send_localized_error(sender, current_lang, transport)
                     .await;
                 return BotOutcome {
                     language: current_lang,
@@ -160,6 +164,7 @@ impl BotEngine {
                     matched_count: 0,
                     catalog_count: catalog_override.map_or(0, <[Product]>::len),
                     error: Some(msg),
+                    delivery_failed: !fallback_sent,
                 };
             }
 
@@ -167,7 +172,7 @@ impl BotEngine {
                 to: sender.to_owned(),
                 body: new_lang.lang_changed().to_owned(),
             };
-            let error = self
+            let (error, delivery_failed) = self
                 .send_or_fallback(sender, new_lang, &reply, transport, context)
                 .await;
             return BotOutcome {
@@ -177,6 +182,7 @@ impl BotEngine {
                 matched_count: 0,
                 catalog_count: catalog_override.map_or(0, <[Product]>::len),
                 error,
+                delivery_failed,
             };
         }
 
@@ -188,7 +194,7 @@ impl BotEngine {
                 to: sender.to_owned(),
                 body: lang.welcome().to_owned(),
             };
-            let error = self
+            let (error, delivery_failed) = self
                 .send_or_fallback(sender, lang, &reply, transport, context)
                 .await;
             return BotOutcome {
@@ -198,6 +204,7 @@ impl BotEngine {
                 matched_count: 0,
                 catalog_count: catalog_override.map_or(0, <[Product]>::len),
                 error,
+                delivery_failed,
             };
         }
 
@@ -224,7 +231,7 @@ impl BotEngine {
                         .await;
                     self.notify_admin_if_live(context, "HandlerError", &msg, transport)
                         .await;
-                    self.send_localized_error(sender, lang, transport).await;
+                    let fallback_sent = self.send_localized_error(sender, lang, transport).await;
                     return BotOutcome {
                         language: lang,
                         reply_mode,
@@ -232,6 +239,7 @@ impl BotEngine {
                         matched_count: 0,
                         catalog_count: 0,
                         error: Some(msg),
+                        delivery_failed: !fallback_sent,
                     };
                 }
             }
@@ -242,7 +250,7 @@ impl BotEngine {
         let matched_count = results.len();
 
         let reply = build_catalog_reply(sender, &normalized, &results, lang, &reply_mode);
-        let error = self
+        let (error, delivery_failed) = self
             .send_or_fallback(sender, lang, &reply, transport, context)
             .await;
 
@@ -253,6 +261,7 @@ impl BotEngine {
             matched_count,
             catalog_count,
             error,
+            delivery_failed,
         }
     }
 
@@ -275,16 +284,16 @@ impl BotEngine {
         reply: &OutboundReply,
         transport: &dyn WhatsAppTransport,
         context: DispatchContext,
-    ) -> Option<String> {
+    ) -> (Option<String>, bool) {
         if let Err(err) = transport.send(reply).await {
             let msg = err.to_string();
             tracing::error!(error = %msg, "Failed to send WhatsApp reply");
             self.notify_admin_if_live(context, "HandlerError", &msg, transport)
                 .await;
-            self.send_localized_error(sender, lang, transport).await;
-            return Some(msg);
+            let fallback_sent = self.send_localized_error(sender, lang, transport).await;
+            return (Some(msg), !fallback_sent);
         }
-        None
+        (None, false)
     }
 
     async fn send_localized_error(
@@ -292,7 +301,7 @@ impl BotEngine {
         sender: &str,
         lang: Lang,
         transport: &dyn WhatsAppTransport,
-    ) {
+    ) -> bool {
         let fallback = OutboundReply::Text {
             to: sender.to_owned(),
             body: truncate_chars(
@@ -302,7 +311,9 @@ impl BotEngine {
         };
         if let Err(err) = transport.send(&fallback).await {
             tracing::error!(error = %err, "Failed to deliver localized fallback error message");
+            return false;
         }
+        true
     }
 }
 

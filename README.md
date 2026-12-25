@@ -107,8 +107,8 @@ See [`assets/sample_catalog.csv`](assets/sample_catalog.csv) for a complete read
 | `WEBHOOK_INGRESS_RATE_LIMIT_PER_MIN` | No | `600` | High-ceiling per-IP webhook ingress cap per minute |
 | `WEBHOOK_AUTH_FAIL_LIMIT_PER_MIN` | No | `30` | Per-IP failed webhook auth attempts/min before pre-body `429` block |
 | `TRUST_PROXY_HEADERS` | No | `false` | Set `true` behind a trusted edge/reverse proxy to read `CLIENT_IP_HEADER` (or rightmost `X-Forwarded-For` when unset) |
-| `CLIENT_IP_HEADER` | No | - | Optional edge client IP header when `TRUST_PROXY_HEADERS=true` (e.g. `true-client-ip` on Render/Cloudflare, `fly-client-ip` on Fly.io; omit for rightmost `X-Forwarded-For` behind a single proxy) |
-| `SIMULATOR_ENABLED` | No | `true` | Set `false` to disable `/` and `/api/simulate` for webhook-only deployments |
+| `CLIENT_IP_HEADER` | No | - | Optional edge client IP header when `TRUST_PROXY_HEADERS=true` (e.g. `cf-connecting-ip` on Cloudflare, `true-client-ip` on Render or Cloudflare Enterprise with Managed Transform, `fly-client-ip` on Fly.io; omit for rightmost `X-Forwarded-For` behind a single proxy) |
+| `SIMULATOR_ENABLED` | No | `false` in prod / `true` in `SIMULATOR_ONLY` | Controls whether `/`, `/api/catalog`, and `/api/simulate` are mounted |
 | `HOST` / `PORT` | No | `0.0.0.0` / `3000` | HTTP listen address |
 
 ---

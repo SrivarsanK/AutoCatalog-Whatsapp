@@ -80,6 +80,25 @@ async fn main() {
             );
             std::process::exit(1);
         }
+        match storage
+            .count_foreign_pending_messages(&owner_phone_id)
+            .await
+        {
+            Ok(foreign) if foreign > 0 => {
+                tracing::error!(
+                    foreign_pending_count = foreign,
+                    active_phone_id = %owner_phone_id,
+                    "SQLite contains pending webhook messages belonging to a different PHONE_ID; /health will report degraded until replayed under that outgoing number's credentials or cleared"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to inspect foreign pending webhook messages at startup"
+                );
+            }
+            _ => {}
+        }
     } else if let Ok(pending) = storage.count_pending_messages().await
         && pending > 0
     {

@@ -106,13 +106,15 @@ impl Config {
             _ => RunMode::Production,
         };
 
-        let simulator_enabled = !matches!(
-            get_trimmed("SIMULATOR_ENABLED")
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("false" | "0" | "no")
-        );
+        let simulator_enabled = match get_trimmed("SIMULATOR_ENABLED")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("true" | "1" | "yes") => true,
+            Some("false" | "0" | "no") => false,
+            _ => run_mode == RunMode::SimulatorOnly,
+        };
 
         let allow_dry_run_transport = run_mode == RunMode::SimulatorOnly
             || matches!(

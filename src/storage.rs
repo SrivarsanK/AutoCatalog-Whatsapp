@@ -190,7 +190,7 @@ impl StateStore {
             if should_prune && ttl_secs > 0 {
                 let cutoff = now.saturating_sub(ttl_secs);
                 let _ = guard.execute(
-                    "DELETE FROM processed_messages WHERE status = 'completed' AND received_at < ?1",
+                    "DELETE FROM processed_messages WHERE status IN ('completed', 'failed') AND received_at < ?1",
                     params![cutoff],
                 )?;
             }
@@ -206,11 +206,21 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
-    /// Mark an enqueued webhook message as `completed` and clear its payload fields
-    /// under `PRAGMA secure_delete = ON` so customer numbers and text are not retained after handling.
-    pub async fn mark_message_completed(&self, message_id: &str) -> Result<(), StorageError> {
+    /// Mark an enqueued webhook message as `completed` (or `failed` when both the primary reply
+    /// and localized fallback failed to deliver) and clear its payload fields under
+    /// `PRAGMA secure_delete = ON` so customer numbers and text are not retained after handling.
+    pub async fn mark_message_finished(
+        &self,
+        message_id: &str,
+        delivery_failed: bool,
+    ) -> Result<(), StorageError> {
         let conn = Arc::clone(&self.conn);
         let msg_id = message_id.to_owned();
+        let final_status = if delivery_failed {
+            "failed"
+        } else {
+            "completed"
+        };
         let now = unix_now_secs();
         tokio::task::spawn_blocking(move || {
             let guard = conn
@@ -218,14 +228,18 @@ impl StateStore {
                 .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
             guard.execute(
                 "UPDATE processed_messages
-                 SET status = 'completed', sender = '', body = '', completed_at = ?2
+                 SET status = ?2, sender = '', body = '', completed_at = ?3
                  WHERE message_id = ?1",
-                params![msg_id, now],
+                params![msg_id, final_status, now],
             )?;
             Ok(())
         })
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    pub async fn mark_message_completed(&self, message_id: &str) -> Result<(), StorageError> {
+        self.mark_message_finished(message_id, false).await
     }
 
     /// Load unfinished (`status = 'pending'`) webhook messages belonging strictly to `phone_id`
@@ -321,6 +335,51 @@ impl StateStore {
                 .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
             let count: i64 = guard.query_row(
                 "SELECT COUNT(*) FROM processed_messages WHERE status = 'pending' AND sender != ''",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Count pending rows owned by a different business `phone_id` so switching `PHONE_ID` with
+    /// unfinished rows for the outgoing number surfaces clearly at startup and on `/health`.
+    pub async fn count_foreign_pending_messages(
+        &self,
+        active_phone_id: &str,
+    ) -> Result<usize, StorageError> {
+        if active_phone_id.is_empty() {
+            return Ok(0);
+        }
+        let conn = Arc::clone(&self.conn);
+        let owner = active_phone_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let count: i64 = guard.query_row(
+                "SELECT COUNT(*) FROM processed_messages
+                 WHERE status = 'pending' AND phone_id != '' AND phone_id != ?1 AND sender != ''",
+                params![owner],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Count retained webhook rows whose primary reply and localized fallback both failed.
+    pub async fn count_failed_messages(&self) -> Result<usize, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let count: i64 = guard.query_row(
+                "SELECT COUNT(*) FROM processed_messages WHERE status = 'failed'",
                 [],
                 |row| row.get(0),
             )?;
