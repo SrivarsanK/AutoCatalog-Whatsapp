@@ -10,6 +10,7 @@ use crate::whatsapp::{AdminNotifier, OutboundReply, ReplyMode, WhatsAppTransport
 
 const MAX_QUERY_CHARS: usize = 100;
 const MAX_META_IMAGE_CAPTION_CHARS: usize = 1024;
+const MAX_META_INTERACTIVE_BODY_CHARS: usize = 1024;
 const MAX_META_TEXT_BODY_CHARS: usize = 4096;
 const MAX_CARD_DESCRIPTION_CHARS: usize = 280;
 const GREETINGS: &[&str] = &["hi", "hello", "hey", "start", "menu", "catalog"];
@@ -430,7 +431,7 @@ impl BotEngine {
                     {
                         Ok(grounded) => {
                             if !grounded.products.is_empty() {
-                                let replies = build_ai_grounded_replies(
+                                let reply = build_ai_grounded_reply(
                                     sender,
                                     &grounded.intro_message,
                                     &grounded.products,
@@ -438,11 +439,11 @@ impl BotEngine {
                                     &reply_mode,
                                 );
                                 let (error, disposition) = self
-                                    .send_batch_or_fallback(
+                                    .send_or_fallback(
                                         owner_phone_id,
                                         sender,
                                         lang,
-                                        &replies,
+                                        &reply,
                                         transport,
                                         context,
                                     )
@@ -596,26 +597,6 @@ impl BotEngine {
         (None, DeliveryDisposition::Delivered)
     }
 
-    async fn send_batch_or_fallback(
-        &self,
-        owner_phone_id: Option<&str>,
-        sender: &str,
-        lang: Lang,
-        replies: &[OutboundReply],
-        transport: &dyn WhatsAppTransport,
-        context: DispatchContext,
-    ) -> (Option<String>, DeliveryDisposition) {
-        for reply in replies {
-            let (err, disp) = self
-                .send_or_fallback(owner_phone_id, sender, lang, reply, transport, context)
-                .await;
-            if err.is_some() {
-                return (err, disp);
-            }
-        }
-        (None, DeliveryDisposition::Delivered)
-    }
-
     async fn send_localized_error(
         &self,
         owner_phone_id: Option<&str>,
@@ -650,72 +631,78 @@ impl BotEngine {
     }
 }
 
-fn build_ai_grounded_replies(
+/// Build a single atomic outbound reply for Gemini-grounded recommendations across both
+/// `NativeMeta` (embedding the intro directly inside Meta's interactive `body.text`, max 1024
+/// chars) and `TextCard`, eliminating any possibility of partial multi-message replay on pause.
+fn build_ai_grounded_reply(
     sender: &str,
     intro: &str,
     results: &[Product],
     lang: Lang,
     mode: &ReplyMode,
-) -> Vec<OutboundReply> {
+) -> OutboundReply {
+    let trimmed_intro = intro.trim();
     match results {
-        [] => vec![OutboundReply::Text {
+        [] => OutboundReply::Text {
             to: sender.to_owned(),
             body: truncate_chars(intro, MAX_META_TEXT_BODY_CHARS),
-        }],
+        },
         [single] => match mode {
-            ReplyMode::NativeMeta { catalog_id } => vec![
-                OutboundReply::Text {
-                    to: sender.to_owned(),
-                    body: truncate_chars(intro, MAX_META_TEXT_BODY_CHARS),
-                },
+            ReplyMode::NativeMeta { catalog_id } => {
+                let body_text = if trimmed_intro.is_empty() {
+                    lang.product_detail_body().to_owned()
+                } else {
+                    truncate_chars(trimmed_intro, MAX_META_INTERACTIVE_BODY_CHARS)
+                };
                 OutboundReply::SingleProduct {
                     to: sender.to_owned(),
                     catalog_id: catalog_id.clone(),
                     sku: single.sku.clone(),
-                    body_text: lang.product_detail_body().to_owned(),
-                },
-            ],
+                    body_text,
+                }
+            }
             ReplyMode::TextCard => {
                 let card = format!("{intro}\n\n{}", format_single_product_card(single, lang));
                 if let Some(ref image_url) = single.image_url {
-                    vec![OutboundReply::ImageCard {
+                    OutboundReply::ImageCard {
                         to: sender.to_owned(),
                         image_url: image_url.clone(),
                         caption: truncate_chars(&card, MAX_META_IMAGE_CAPTION_CHARS),
-                    }]
+                    }
                 } else {
-                    vec![OutboundReply::Text {
+                    OutboundReply::Text {
                         to: sender.to_owned(),
                         body: truncate_chars(&card, MAX_META_TEXT_BODY_CHARS),
-                    }]
+                    }
                 }
             }
         },
         many => match mode {
-            ReplyMode::NativeMeta { catalog_id } => vec![
-                OutboundReply::Text {
-                    to: sender.to_owned(),
-                    body: truncate_chars(intro, MAX_META_TEXT_BODY_CHARS),
-                },
+            ReplyMode::NativeMeta { catalog_id } => {
+                let body_text = if trimmed_intro.is_empty() {
+                    lang.product_list_body().to_owned()
+                } else {
+                    truncate_chars(trimmed_intro, MAX_META_INTERACTIVE_BODY_CHARS)
+                };
                 OutboundReply::ProductList {
                     to: sender.to_owned(),
                     catalog_id: catalog_id.clone(),
                     header_text: lang.multiple_results_header(many.len()),
-                    body_text: lang.product_list_body().to_owned(),
+                    body_text,
                     section_title: lang.search_results_section_title().to_owned(),
                     skus: many.iter().map(|p| p.sku.clone()).collect(),
-                },
-            ],
+                }
+            }
             ReplyMode::TextCard => {
                 let header = lang.multiple_results_header(many.len());
                 let body = format!(
                     "{intro}\n\n{}",
                     format_product_list_card(&header, many, lang)
                 );
-                vec![OutboundReply::Text {
+                OutboundReply::Text {
                     to: sender.to_owned(),
                     body: truncate_chars(&body, MAX_META_TEXT_BODY_CHARS),
-                }]
+                }
             }
         },
     }

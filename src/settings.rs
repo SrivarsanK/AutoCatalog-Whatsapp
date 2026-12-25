@@ -90,12 +90,23 @@ impl WhatsAppSettingsSnapshot {
         missing
     }
 
+    /// Credentials strictly required to authenticate signed `POST /webhook` deliveries and
+    /// dispatch outbound replies to Meta Cloud API (matching pre-Studio live transport rules for
+    /// already-registered webhooks even when `VERIFY_TOKEN` is omitted).
+    pub fn has_live_delivery_credentials(&self) -> bool {
+        self.phone_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self.wa_token.as_ref().is_some_and(|s| !s.is_empty())
+            && self.app_secret.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
     pub fn ready_for_live(&self) -> bool {
         self.missing_live_fields().is_empty()
     }
 
     pub fn effective_transport_kind(&self) -> TransportKind {
-        if self.live_mode && self.ready_for_live() {
+        if self.live_mode && self.has_live_delivery_credentials() {
             TransportKind::MetaCloud
         } else {
             TransportKind::DryRun
@@ -141,6 +152,7 @@ pub struct CatalogSettingsSnapshot {
 #[derive(Debug, Clone)]
 struct EffectiveState {
     run_mode: RunMode,
+    whatsapp_generation: u64,
     env_gemini_key: Option<SecretString>,
     whatsapp: WhatsAppSettingsSnapshot,
     ai: AiSettingsSnapshot,
@@ -325,7 +337,7 @@ impl RuntimeSettings {
                 .get(KEY_WA_LAST_TEST_AT)
                 .and_then(|s| s.parse::<i64>().ok()),
         };
-        if wa.live_mode && !wa.ready_for_live() {
+        if wa.live_mode && !wa.has_live_delivery_credentials() {
             wa.live_mode = false;
         }
 
@@ -379,6 +391,7 @@ impl RuntimeSettings {
         Self {
             inner: Arc::new(RwLock::new(EffectiveState {
                 run_mode: config.run_mode,
+                whatsapp_generation: 1,
                 env_gemini_key: config.gemini_api_key.clone(),
                 whatsapp: wa,
                 ai,
@@ -404,11 +417,23 @@ impl RuntimeSettings {
             .clone()
     }
 
+    /// Atomically read `run_mode`, monotonic `whatsapp_generation`, and `WhatsAppSettingsSnapshot`
+    /// under one read lock so transport and admin alert authority checks never observe a split
+    /// across a pause, credential rotation, or ABA owner switch.
+    pub fn whatsapp_authority_snapshot_with_gen(&self) -> (RunMode, u64, WhatsAppSettingsSnapshot) {
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        (
+            guard.run_mode,
+            guard.whatsapp_generation,
+            guard.whatsapp.clone(),
+        )
+    }
+
     /// Atomically read `run_mode` and `WhatsAppSettingsSnapshot` under one read lock so callers
     /// evaluating live transport authority + credentials never observe a split across a pause.
     pub fn whatsapp_authority_snapshot(&self) -> (RunMode, WhatsAppSettingsSnapshot) {
-        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        (guard.run_mode, guard.whatsapp.clone())
+        let (run_mode, _, snap) = self.whatsapp_authority_snapshot_with_gen();
+        (run_mode, snap)
     }
 
     pub fn ai_snapshot(&self) -> AiSettingsSnapshot {
@@ -638,10 +663,18 @@ impl RuntimeSettings {
                             .to_owned(),
                     ));
                 }
-                let missing = next.missing_live_fields();
-                if !missing.is_empty() {
+                if !prev.live_mode {
+                    let missing = next.missing_live_fields();
+                    if !missing.is_empty() {
+                        return Err(SettingsError::Validation(format!(
+                            "Cannot enable Live Meta WhatsApp Cloud API mode; missing required field(s): {}",
+                            missing.join(", ")
+                        )));
+                    }
+                } else if !next.has_live_delivery_credentials() {
+                    let missing = next.missing_live_fields();
                     return Err(SettingsError::Validation(format!(
-                        "Cannot enable Live Meta WhatsApp Cloud API mode; missing required field(s): {}",
+                        "Cannot keep Live Meta WhatsApp Cloud API mode enabled; missing required field(s): {}",
                         missing.join(", ")
                     )));
                 }
@@ -651,13 +684,15 @@ impl RuntimeSettings {
                 KEY_WA_LIVE_MODE.to_owned(),
                 Some(if requested_live { "true" } else { "false" }.to_owned()),
             ));
-        } else if next.live_mode && !next.ready_for_live() {
-            // If user cleared a required secret while live mode was active, automatically
-            // demote to Simulator Mode fail-closed so we never run half-configured live mode.
+        } else if next.live_mode && !next.has_live_delivery_credentials() {
+            // If user cleared a required delivery/signing credential while live mode was active,
+            // automatically demote to Simulator Mode fail-closed.
             next.live_mode = false;
             db_updates.push((KEY_WA_LIVE_MODE.to_owned(), Some("false".to_owned())));
         }
 
+        let credentials_changed =
+            prev.wa_token != next.wa_token || prev.meta_api_version != next.meta_api_version;
         let transition = WhatsAppTransition {
             prev_live: run_mode != RunMode::SimulatorOnly
                 && prev.effective_transport_kind() == TransportKind::MetaCloud,
@@ -665,6 +700,7 @@ impl RuntimeSettings {
             next_live: run_mode != RunMode::SimulatorOnly
                 && next.effective_transport_kind() == TransportKind::MetaCloud,
             next_phone_id: next.phone_id.clone(),
+            credentials_changed,
         };
 
         let prep_data = before_persist(&transition).await?;
@@ -677,6 +713,7 @@ impl RuntimeSettings {
             if let Some(val) = next_slot.take() {
                 let mut guard = inner.write().unwrap_or_else(|p| p.into_inner());
                 guard.whatsapp = val;
+                guard.whatsapp_generation = guard.whatsapp_generation.saturating_add(1);
             }
         };
         on_commit(&transition, prep_data, &mut publish);
@@ -852,6 +889,7 @@ pub struct WhatsAppTransition {
     pub prev_phone_id: Option<String>,
     pub next_live: bool,
     pub next_phone_id: Option<String>,
+    pub credentials_changed: bool,
 }
 
 /// Mask any secret for safe read-only API responses; never exposes short secrets or full tokens.
@@ -957,5 +995,60 @@ mod tests {
             "919876543210"
         );
         assert!(validate_phone_number("to", "123").is_err());
+    }
+
+    #[tokio::test]
+    async fn inherited_production_live_credentials_without_verify_token_stay_meta_cloud() {
+        let mut cfg = Config::from_lookup(|k| match k {
+            "SIMULATOR_ONLY" => Some("true".to_owned()),
+            _ => None,
+        })
+        .expect("base config");
+        cfg.run_mode = RunMode::Production;
+        cfg.phone_id = Some("100999".to_owned());
+        cfg.wa_token = Some(SecretString::new("test-wa-token"));
+        cfg.app_secret = Some(SecretString::new("test-app-secret"));
+        cfg.verify_token = None;
+
+        let settings = RuntimeSettings::from_config_only(&cfg, TransportKind::MetaCloud);
+        assert_eq!(
+            settings.effective_transport_kind(),
+            TransportKind::MetaCloud
+        );
+        let (_, gen1, snap) = settings.whatsapp_authority_snapshot_with_gen();
+        assert!(snap.live_mode);
+        assert!(snap.has_live_delivery_credentials());
+        assert!(!snap.ready_for_live());
+
+        // Pausing live mode bumps generation; activating live mode via Studio from paused
+        // still enforces verify_token for new activations.
+        let storage = StateStore::open(":memory:").expect("sqlite");
+        settings
+            .update_whatsapp(
+                &storage,
+                WhatsAppSettingsPatch {
+                    live_mode: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("pause ok");
+        let (_, gen2, paused_snap) = settings.whatsapp_authority_snapshot_with_gen();
+        assert!(gen2 > gen1);
+        assert!(!paused_snap.live_mode);
+
+        let reactivate = settings
+            .update_whatsapp(
+                &storage,
+                WhatsAppSettingsPatch {
+                    live_mode: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(reactivate, Err(SettingsError::Validation(_))),
+            "fresh Studio activation from paused must still require verify_token"
+        );
     }
 }

@@ -61,6 +61,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("catalog reached maximum capacity ({0} products)")]
     CatalogFull(usize),
+    #[error("catalog export exceeds maximum supported size ({0} bytes)")]
+    CatalogSizeExceeded(usize),
 }
 
 /// Persistent SQLite store for hashed per-user language preferences and
@@ -844,6 +846,7 @@ impl StateStore {
             insert_catalog_row_tx(&tx, &item, next_order, now)?;
             let rev = bump_catalog_revision_tx(&tx, now)?;
             let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
             tx.commit()?;
             Ok(snapshot)
         })
@@ -923,6 +926,7 @@ impl StateStore {
 
             let rev = bump_catalog_revision_tx(&tx, now)?;
             let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
             tx.commit()?;
             Ok(snapshot)
         })
@@ -1040,6 +1044,7 @@ impl StateStore {
             }
             let rev = bump_catalog_revision_tx(&tx, now)?;
             let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
             tx.commit()?;
             Ok((inserted, snapshot))
         })
@@ -1103,12 +1108,28 @@ impl StateStore {
             }
             let rev = bump_catalog_revision_tx(&tx, now)?;
             let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
             tx.commit()?;
             Ok((count, snapshot))
         })
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
+}
+
+/// Enforce strict round-trip size agreement across Studio CRUD, Sheet CSV export, Studio CSV
+/// import, and Google Sheet sync: every stored managed catalog must serialize within
+/// `MAX_SHEET_CSV_BYTES` (2 MiB) so an exported catalog can always be restored in one operation.
+fn validate_snapshot_export_size(items: &[Product]) -> Result<(), StorageError> {
+    let csv = crate::catalog::export_sheet_csv(items).map_err(|e| {
+        StorageError::Worker(format!("catalog CSV serialization check failed: {e}"))
+    })?;
+    if csv.len() > crate::catalog::MAX_SHEET_CSV_BYTES {
+        return Err(StorageError::CatalogSizeExceeded(
+            crate::catalog::MAX_SHEET_CSV_BYTES,
+        ));
+    }
+    Ok(())
 }
 
 fn bump_catalog_revision_tx(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<u64, StorageError> {

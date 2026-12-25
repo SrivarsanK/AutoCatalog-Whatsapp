@@ -1239,9 +1239,15 @@ async fn gemini_ai_grounded_rag_post_check_and_deterministic_fallback() {
     assert_eq!(native_ai.status(), StatusCode::OK);
     let na_json = body_json(native_ai).await;
     assert_eq!(na_json["ai_used"], true);
-    assert_eq!(na_json["replies"].as_array().unwrap().len(), 2);
-    assert_eq!(na_json["replies"][0]["reply"]["kind"], "text");
-    assert_eq!(na_json["replies"][1]["reply"]["kind"], "product_list");
+    assert_eq!(na_json["replies"].as_array().unwrap().len(), 1);
+    assert_eq!(na_json["replies"][0]["reply"]["kind"], "product_list");
+    assert!(
+        na_json["replies"][0]["reply"]["body_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("500"),
+        "single atomic native Meta product_list should carry Gemini intro inside body_text"
+    );
 
     // 7. Clearing SQLite Gemini key reverts cleanly to GEMINI_API_KEY env fallback.
     let clear_ai = app
@@ -1938,6 +1944,342 @@ async fn managed_catalog_revision_fence_rejects_stale_uninitialized_fallback() {
     assert!(!outcome2.served_stale);
     assert!(outcome2.fetch_error.is_none());
     assert!(!catalog2.health_snapshot().await.stale);
+}
+
+#[tokio::test]
+async fn pause_during_meta_retry_aborts_before_next_post() {
+    use autocatalog_whatsapp::settings::{RuntimeSettings, WhatsAppSettingsPatch};
+    use autocatalog_whatsapp::storage::StateStore;
+    use autocatalog_whatsapp::whatsapp::{
+        DynamicWhatsAppTransport, OutboundReply, TransportError, TransportKind, WhatsAppTransport,
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let first_hit = Arc::new(tokio::sync::Notify::new());
+    let hits_srv = Arc::clone(&hits);
+    let first_hit_srv = Arc::clone(&first_hit);
+    let meta_mock = Router::new().route(
+        "/v22.0/{phone_id}/messages",
+        post(move || {
+            let hits_srv = Arc::clone(&hits_srv);
+            let first_hit_srv = Arc::clone(&first_hit_srv);
+            async move {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                first_hit_srv.notify_one();
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    JsonResponse(json!({ "error": { "message": "temporary 500" } })),
+                )
+            }
+        }),
+    );
+    let meta_base = spawn_mock_server(meta_mock).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "false"),
+        ("ALLOW_INSECURE_META_API_BASE", "true"),
+        ("META_API_BASE", &meta_base),
+        ("PHONE_ID", "100200300"),
+        ("WA_TOKEN", "test-wa-token"),
+        ("APP_SECRET", "test-app-secret"),
+        ("VERIFY_TOKEN", "test-verify-token"),
+    ]);
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let settings = Arc::new(
+        RuntimeSettings::load(&cfg, &storage, TransportKind::MetaCloud).expect("settings"),
+    );
+    let client = autocatalog_whatsapp::build_http_client().expect("http");
+    let transport = Arc::new(DynamicWhatsAppTransport::new(
+        client,
+        &meta_base,
+        Arc::clone(&settings),
+    ));
+
+    let reply = OutboundReply::Text {
+        to: "919876543210".to_owned(),
+        body: "Hello from retry guard".to_owned(),
+    };
+    let send_transport = Arc::clone(&transport);
+    let send_task =
+        tokio::spawn(async move { send_transport.send_for_owner("100200300", &reply).await });
+
+    // Wait for attempt 0 to receive HTTP 500, then pause live delivery during the 200ms backoff!
+    first_hit.notified().await;
+    settings
+        .update_whatsapp(
+            &storage,
+            WhatsAppSettingsPatch {
+                live_mode: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pause settings");
+
+    let res = send_task.await.expect("join send task");
+    assert!(
+        matches!(res, Err(TransportError::LiveDeliveryPaused)),
+        "expected LiveDeliveryPaused when paused during backoff, got: {res:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "must not issue retry POST after live delivery is paused"
+    );
+}
+
+#[tokio::test]
+async fn admin_notifier_rejects_aba_rotation_stale_generation() {
+    use autocatalog_whatsapp::settings::{RuntimeSettings, WhatsAppSettingsPatch};
+    use autocatalog_whatsapp::storage::StateStore;
+    use autocatalog_whatsapp::whatsapp::{
+        DynamicWhatsAppTransport, OutboundReply, TransportError, TransportKind, WhatsAppTransport,
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let meta_mock = Router::new().route(
+        "/v22.0/{phone_id}/messages",
+        post(move || {
+            let hits_srv = Arc::clone(&hits_srv);
+            async move {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    JsonResponse(json!({ "messages": [{ "id": "wamid.ok" }] })),
+                )
+            }
+        }),
+    );
+    let meta_base = spawn_mock_server(meta_mock).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "false"),
+        ("ALLOW_INSECURE_META_API_BASE", "true"),
+        ("META_API_BASE", &meta_base),
+        ("PHONE_ID", "111000"),
+        ("WA_TOKEN", "test-wa-token"),
+        ("APP_SECRET", "test-app-secret"),
+        ("VERIFY_TOKEN", "test-verify-token"),
+        ("ADMIN_PHONE", "919111111111"),
+    ]);
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let settings = Arc::new(
+        RuntimeSettings::load(&cfg, &storage, TransportKind::MetaCloud).expect("settings"),
+    );
+    let client = autocatalog_whatsapp::build_http_client().expect("http");
+    let transport = DynamicWhatsAppTransport::new(client, &meta_base, Arc::clone(&settings));
+
+    // Capture owner A's generation (gen 1), then rotate A -> B -> A with a different admin_phone.
+    let (_, gen_a1, _) = settings.whatsapp_authority_snapshot_with_gen();
+    settings
+        .update_whatsapp(
+            &storage,
+            WhatsAppSettingsPatch {
+                phone_id: Some("222000".to_owned()),
+                admin_phone: Some("919222222222".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("switch to B");
+    settings
+        .update_whatsapp(
+            &storage,
+            WhatsAppSettingsPatch {
+                phone_id: Some("111000".to_owned()),
+                admin_phone: Some("919333333333".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("restore A");
+
+    let stale_alert = OutboundReply::Text {
+        to: "919222222222".to_owned(),
+        body: "stale admin alert".to_owned(),
+    };
+    let err = transport
+        .send_for_owner_generation("111000", Some(gen_a1), &stale_alert)
+        .await;
+    assert!(
+        matches!(err, Err(TransportError::LiveDeliveryPaused)),
+        "ABA rotation must reject send with stale authority generation, got: {err:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn catalog_2mib_export_size_enforced_across_crud_and_import() {
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("ADMIN_DASHBOARD_TOKEN", "size-admin-tok"),
+    ]);
+    let state = build_app_state(cfg).expect("state");
+    let app = build_router(state);
+
+    // Build an import CSV whose exported managed Sheet CSV exceeds MAX_SHEET_CSV_BYTES (2 MiB):
+    // 1,800 rows * ~1,270 bytes/row ~= 2.28 MiB (> 2 MiB), within MAX_CATALOG_ITEMS (2,000).
+    let long_desc = "a".repeat(950);
+    let long_kw = "k".repeat(280);
+    let mut big_csv = String::from("sku,name,category,description,keywords,price,currency,stock\n");
+    for i in 0..1_800 {
+        big_csv.push_str(&format!(
+            "BIG-{i:04},Item {i:04},Cat,{long_desc},{long_kw},499,INR,10\n"
+        ));
+    }
+    assert!(big_csv.len() > 2 * 1024 * 1024);
+
+    let oversize_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "size-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": big_csv, "mode": "replace" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversize_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Fill catalog just below 2 MiB (~1,648 rows * 1,271 bytes ~= 2,094,600 bytes) and prove
+    // that CRUD POST /api/catalog/items also refuses pushing exported CSV size over 2 MiB.
+    let mut near_limit_csv =
+        String::from("sku,name,category,description,keywords,price,currency,stock\n");
+    for i in 0..1_648 {
+        near_limit_csv.push_str(&format!(
+            "NEAR-{i:04},Item {i:04},Cat,{long_desc},{long_kw},499,INR,10\n"
+        ));
+    }
+    let near_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "size-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": near_limit_csv, "mode": "replace" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(near_resp.status(), StatusCode::OK);
+
+    // Push past 2 MiB via CRUD POST -> must fail with 400 and leave SQLite unchanged.
+    let mut rejected = false;
+    for extra in 0..6 {
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/items")
+                    .header("x-admin-token", "size-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sku": format!("OVER-{extra}"),
+                            "name": format!("Overflow Item {extra}"),
+                            "category": "Cat",
+                            "description": long_desc,
+                            "keywords": long_kw,
+                            "price": 499,
+                            "currency": "INR",
+                            "stock": 10
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if create_resp.status() == StatusCode::BAD_REQUEST {
+            rejected = true;
+            break;
+        }
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+    }
+    assert!(
+        rejected,
+        "CRUD POST must reject crossing the 2 MiB managed catalog export limit"
+    );
+
+    // Now import a valid catalog right under 2 MiB containing quotes (which expand in JSON),
+    // export it via /api/catalog/export-sheet-csv, and verify one-shot re-import succeeds!
+    let quoted_desc = "\"pure cotton\" ".repeat(60);
+    let mut valid_csv =
+        String::from("sku,name,category,description,keywords,price,currency,stock\n");
+    for i in 0..100 {
+        valid_csv.push_str(&format!(
+            "OK-{i:04},Kurta {i:04},Apparel,\"{}\",cotton,499,INR,5\n",
+            quoted_desc.replace('"', "\"\"")
+        ));
+    }
+    let ok_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "size-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": valid_csv, "mode": "replace" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_import.status(), StatusCode::OK);
+
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/catalog/export-sheet-csv")
+                .header("x-admin-token", "size-admin-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let exported_bytes = export_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect export body")
+        .to_bytes();
+    let exported = String::from_utf8(exported_bytes.to_vec()).expect("utf8 csv");
+    assert!(exported.len() <= 2 * 1024 * 1024);
+
+    let reimport_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/catalog/import-csv")
+                .header("x-admin-token", "size-admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "csv": exported, "mode": "replace" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reimport_resp.status(), StatusCode::OK);
+    let reimport_json = body_json(reimport_resp).await;
+    assert_eq!(reimport_json["total_items"], 100);
 }
 
 #[derive(Clone)]

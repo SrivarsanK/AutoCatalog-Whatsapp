@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::catalog::MAX_WHATSAPP_LIST_ITEMS;
 use crate::config::SecretString;
@@ -224,6 +224,18 @@ pub trait WhatsAppTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<(), TransportError>> {
         self.send(reply)
     }
+
+    /// Deliver an outbound reply bound to both `owner_phone_id` and an exact `RuntimeSettings`
+    /// authority generation (used by admin alerts so an ABA owner rotation between recipient
+    /// selection and HTTP POST is rejected before sending).
+    fn send_for_owner_generation<'a>(
+        &'a self,
+        owner_phone_id: &'a str,
+        _expected_generation: Option<u64>,
+        reply: &'a OutboundReply,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        self.send_for_owner(owner_phone_id, reply)
+    }
 }
 
 pub struct MetaCloudTransport {
@@ -258,67 +270,82 @@ impl MetaCloudTransport {
         self.base_backoff = base_backoff;
         self
     }
+
+    /// Send `reply` with retries while re-checking `check_authority` immediately before EVERY
+    /// `client.post(...)` attempt (attempt 0 and every retry after backoff). If live delivery is
+    /// paused or credentials rotate before a POST begins, returns immediately without starting
+    /// the new HTTP request.
+    pub async fn send_with_authority_check<F>(
+        &self,
+        reply: &OutboundReply,
+        check_authority: F,
+    ) -> Result<(), TransportError>
+    where
+        F: Fn() -> Result<(), TransportError>,
+    {
+        let payload = reply.to_meta_json();
+        let mut attempt = 0usize;
+
+        loop {
+            check_authority()?;
+
+            let res = self
+                .client
+                .post(&self.endpoint_url)
+                .bearer_auth(self.wa_token.expose())
+                .json(&payload)
+                .send()
+                .await;
+
+            match res {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let body = response
+                        .text()
+                        .await
+                        .unwrap_or_default()
+                        .chars()
+                        .take(240)
+                        .collect::<String>();
+                    let retryable = status == 429 || (500..=599).contains(&status);
+                    if retryable && attempt < self.max_retries {
+                        let delay = self.base_backoff.saturating_mul(1u32 << attempt);
+                        tracing::warn!(
+                            status,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            "Transient Meta API error, retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(TransportError::ApiStatus { status, body });
+                }
+                Err(err) => {
+                    if attempt < self.max_retries {
+                        let delay = self.base_backoff.saturating_mul(1u32 << attempt);
+                        tracing::warn!(
+                            error = %err,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            "Network error calling Meta API, retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(TransportError::Network(err.to_string()));
+                }
+            }
+        }
+    }
 }
 
 impl WhatsAppTransport for MetaCloudTransport {
     fn send<'a>(&'a self, reply: &'a OutboundReply) -> BoxFuture<'a, Result<(), TransportError>> {
-        Box::pin(async move {
-            let payload = reply.to_meta_json();
-            let mut attempt = 0usize;
-
-            loop {
-                let res = self
-                    .client
-                    .post(&self.endpoint_url)
-                    .bearer_auth(self.wa_token.expose())
-                    .json(&payload)
-                    .send()
-                    .await;
-
-                match res {
-                    Ok(response) if response.status().is_success() => return Ok(()),
-                    Ok(response) => {
-                        let status = response.status().as_u16();
-                        let body = response
-                            .text()
-                            .await
-                            .unwrap_or_default()
-                            .chars()
-                            .take(240)
-                            .collect::<String>();
-                        let retryable = status == 429 || (500..=599).contains(&status);
-                        if retryable && attempt < self.max_retries {
-                            let delay = self.base_backoff.saturating_mul(1u32 << attempt);
-                            tracing::warn!(
-                                status,
-                                attempt = attempt + 1,
-                                delay_ms = delay.as_millis() as u64,
-                                "Transient Meta API error, retrying"
-                            );
-                            tokio::time::sleep(delay).await;
-                            attempt += 1;
-                            continue;
-                        }
-                        return Err(TransportError::ApiStatus { status, body });
-                    }
-                    Err(err) => {
-                        if attempt < self.max_retries {
-                            let delay = self.base_backoff.saturating_mul(1u32 << attempt);
-                            tracing::warn!(
-                                error = %err,
-                                attempt = attempt + 1,
-                                delay_ms = delay.as_millis() as u64,
-                                "Network error calling Meta API, retrying"
-                            );
-                            tokio::time::sleep(delay).await;
-                            attempt += 1;
-                            continue;
-                        }
-                        return Err(TransportError::Network(err.to_string()));
-                    }
-                }
-            }
-        })
+        Box::pin(async move { self.send_with_authority_check(reply, || Ok(())).await })
     }
 }
 
@@ -341,6 +368,21 @@ struct CachedMetaClient {
     transport: Arc<MetaCloudTransport>,
 }
 
+struct ResolvedLiveClient {
+    transport: Arc<MetaCloudTransport>,
+    phone_id: String,
+    api_version: String,
+    token_fingerprint: String,
+}
+
+fn token_fingerprint(token: &SecretString) -> String {
+    format!(
+        "{}:{}",
+        token.expose().len(),
+        hex::encode(Sha256::digest(token.expose().as_bytes()))
+    )
+}
+
 /// Hot-switchable WhatsApp transport driven by `RuntimeSettings` so merchants can toggle
 /// between Simulator Mode (`DryRunTransport`) and Live Meta WhatsApp Cloud API Mode without
 /// restarting or redeploying the server.
@@ -348,7 +390,7 @@ pub struct DynamicWhatsAppTransport {
     client: reqwest::Client,
     meta_api_base: String,
     settings: Arc<RuntimeSettings>,
-    cached: RwLock<Option<CachedMetaClient>>,
+    cached: Mutex<Option<CachedMetaClient>>,
 }
 
 impl DynamicWhatsAppTransport {
@@ -361,17 +403,66 @@ impl DynamicWhatsAppTransport {
             client,
             meta_api_base: meta_api_base.into().trim_end_matches('/').to_owned(),
             settings,
-            cached: RwLock::new(None),
+            cached: Mutex::new(None),
         }
     }
 
-    async fn resolve_live_transport(
+    fn verify_live_authority(
         &self,
         expected_owner_phone_id: Option<&str>,
-    ) -> Result<Arc<MetaCloudTransport>, TransportError> {
-        let (run_mode, snap) = self.settings.whatsapp_authority_snapshot();
+        expected_generation: Option<u64>,
+        resolved_phone_id: &str,
+        resolved_api_version: &str,
+        resolved_token_fp: &str,
+    ) -> Result<(), TransportError> {
+        let (run_mode, generation, snap) = self.settings.whatsapp_authority_snapshot_with_gen();
         if run_mode == crate::config::RunMode::SimulatorOnly
             || snap.effective_transport_kind() != TransportKind::MetaCloud
+        {
+            return Err(TransportError::LiveDeliveryPaused);
+        }
+        if let Some(expected_gen) = expected_generation
+            && generation != expected_gen
+        {
+            return Err(TransportError::LiveDeliveryPaused);
+        }
+        let active_phone_id = snap.phone_id.ok_or(TransportError::LiveDeliveryPaused)?;
+        if let Some(expected) = expected_owner_phone_id
+            && (expected.is_empty() || expected != active_phone_id)
+        {
+            return Err(TransportError::OwnerMismatch {
+                expected: expected.to_owned(),
+                active: active_phone_id,
+            });
+        }
+        if active_phone_id != resolved_phone_id {
+            return Err(TransportError::OwnerMismatch {
+                expected: resolved_phone_id.to_owned(),
+                active: active_phone_id,
+            });
+        }
+        let wa_token = snap.wa_token.ok_or(TransportError::LiveDeliveryPaused)?;
+        if snap.meta_api_version != resolved_api_version
+            || token_fingerprint(&wa_token) != resolved_token_fp
+        {
+            return Err(TransportError::LiveDeliveryPaused);
+        }
+        Ok(())
+    }
+
+    fn resolve_live_transport(
+        &self,
+        expected_owner_phone_id: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> Result<ResolvedLiveClient, TransportError> {
+        let (run_mode, generation, snap) = self.settings.whatsapp_authority_snapshot_with_gen();
+        if run_mode == crate::config::RunMode::SimulatorOnly
+            || snap.effective_transport_kind() != TransportKind::MetaCloud
+        {
+            return Err(TransportError::LiveDeliveryPaused);
+        }
+        if let Some(expected_gen) = expected_generation
+            && generation != expected_gen
         {
             return Err(TransportError::LiveDeliveryPaused);
         }
@@ -386,21 +477,23 @@ impl DynamicWhatsAppTransport {
         }
         let wa_token = snap.wa_token.ok_or(TransportError::LiveDeliveryPaused)?;
         let api_version = snap.meta_api_version;
-        let token_fp = format!(
-            "{}:{}",
-            wa_token.expose().len(),
-            hex::encode(Sha256::digest(wa_token.expose().as_bytes()))
-        );
+        let token_fp = token_fingerprint(&wa_token);
 
+        let mut guard = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.as_ref()
+            && entry.phone_id == phone_id
+            && entry.api_version == api_version
+            && entry.token_fingerprint == token_fp
         {
-            let guard = self.cached.read().await;
-            if let Some(entry) = guard.as_ref()
-                && entry.phone_id == phone_id
-                && entry.api_version == api_version
-                && entry.token_fingerprint == token_fp
-            {
-                return Ok(Arc::clone(&entry.transport));
-            }
+            return Ok(ResolvedLiveClient {
+                transport: Arc::clone(&entry.transport),
+                phone_id,
+                api_version,
+                token_fingerprint: token_fp,
+            });
         }
 
         let transport = Arc::new(MetaCloudTransport::new(
@@ -410,23 +503,45 @@ impl DynamicWhatsAppTransport {
             &phone_id,
             wa_token,
         ));
-        let mut guard = self.cached.write().await;
         *guard = Some(CachedMetaClient {
+            phone_id: phone_id.clone(),
+            api_version: api_version.clone(),
+            token_fingerprint: token_fp.clone(),
+            transport: Arc::clone(&transport),
+        });
+        Ok(ResolvedLiveClient {
+            transport,
             phone_id,
             api_version,
             token_fingerprint: token_fp,
-            transport: Arc::clone(&transport),
-        });
-        Ok(transport)
+        })
+    }
+
+    async fn send_checked(
+        &self,
+        expected_owner_phone_id: Option<&str>,
+        expected_generation: Option<u64>,
+        reply: &OutboundReply,
+    ) -> Result<(), TransportError> {
+        let resolved = self.resolve_live_transport(expected_owner_phone_id, expected_generation)?;
+        resolved
+            .transport
+            .send_with_authority_check(reply, || {
+                self.verify_live_authority(
+                    expected_owner_phone_id,
+                    expected_generation,
+                    &resolved.phone_id,
+                    &resolved.api_version,
+                    &resolved.token_fingerprint,
+                )
+            })
+            .await
     }
 }
 
 impl WhatsAppTransport for DynamicWhatsAppTransport {
     fn send<'a>(&'a self, reply: &'a OutboundReply) -> BoxFuture<'a, Result<(), TransportError>> {
-        Box::pin(async move {
-            let live = self.resolve_live_transport(None).await?;
-            live.send(reply).await
-        })
+        Box::pin(async move { self.send_checked(None, None, reply).await })
     }
 
     fn check_owner_active(&self, owner_phone_id: &str) -> Result<(), TransportError> {
@@ -454,9 +569,18 @@ impl WhatsAppTransport for DynamicWhatsAppTransport {
         owner_phone_id: &'a str,
         reply: &'a OutboundReply,
     ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move { self.send_checked(Some(owner_phone_id), None, reply).await })
+    }
+
+    fn send_for_owner_generation<'a>(
+        &'a self,
+        owner_phone_id: &'a str,
+        expected_generation: Option<u64>,
+        reply: &'a OutboundReply,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
         Box::pin(async move {
-            let live = self.resolve_live_transport(Some(owner_phone_id)).await?;
-            live.send(reply).await
+            self.send_checked(Some(owner_phone_id), expected_generation, reply)
+                .await
         })
     }
 }
@@ -807,11 +931,41 @@ impl AdminNotifier {
         self
     }
 
-    fn effective_admin_phone(&self) -> Option<String> {
+    /// Atomically verify originating owner authority and resolve `admin_phone` plus the exact
+    /// settings generation from a single `RuntimeSettings` read snapshot so a runtime rotation
+    /// (including A -> B -> A) can never target an admin recipient from a different configuration.
+    fn resolve_owner_admin_snapshot(
+        &self,
+        owner_phone_id: Option<&str>,
+        transport: &dyn WhatsAppTransport,
+    ) -> Option<(String, Option<u64>)> {
         if let Some(ref settings) = self.runtime_settings {
-            return settings.whatsapp_snapshot().admin_phone;
+            let (run_mode, generation, snap) = settings.whatsapp_authority_snapshot_with_gen();
+            if let Some(owner) = owner_phone_id {
+                if run_mode == crate::config::RunMode::SimulatorOnly
+                    || snap.effective_transport_kind() != TransportKind::MetaCloud
+                    || snap.phone_id.as_deref() != Some(owner)
+                    || snap.wa_token.is_none()
+                {
+                    return None;
+                }
+                if let Err(err) = transport.check_owner_active(owner)
+                    && err.is_deferred_ownership()
+                {
+                    return None;
+                }
+            }
+            let admin_phone = snap.admin_phone?;
+            return Some((admin_phone, Some(generation)));
         }
-        self.admin_phone.clone()
+
+        if let Some(owner) = owner_phone_id
+            && let Err(err) = transport.check_owner_active(owner)
+            && err.is_deferred_ownership()
+        {
+            return None;
+        }
+        self.admin_phone.clone().map(|p| (p, None))
     }
 
     pub async fn notify(
@@ -824,9 +978,9 @@ impl AdminNotifier {
             .await;
     }
 
-    /// Send a rate-limited admin alert strictly bound to `owner_phone_id` when provided, so
-    /// stale prior-owner errors after a live number switch never alert a successor owner's
-    /// administrator or consume the successor owner's alert cooldown.
+    /// Send a rate-limited admin alert strictly bound to `owner_phone_id` and its exact settings
+    /// generation when provided, so stale prior-owner errors or ABA rotations never alert a
+    /// different owner's administrator or consume another owner's alert cooldown.
     pub async fn notify_for_owner(
         &self,
         owner_phone_id: Option<&str>,
@@ -834,29 +988,19 @@ impl AdminNotifier {
         error_detail: &str,
         transport: &dyn WhatsAppTransport,
     ) {
-        if let Some(owner) = owner_phone_id
-            && let Err(err) = transport.check_owner_active(owner)
-            && err.is_deferred_ownership()
-        {
-            tracing::debug!(
-                error_type,
-                owner_phone_id = owner,
-                "Skipping admin alert because originating WhatsApp owner is no longer active"
-            );
-            return;
-        }
-
-        let Some(admin_phone) = self.effective_admin_phone() else {
-            tracing::warn!(
-                error_type,
-                "ADMIN_PHONE not configured; skipping admin alert"
-            );
-            return;
-        };
-
         let cooldown_key = (owner_phone_id.map(ToOwned::to_owned), error_type.to_owned());
-        {
+        let (admin_phone, expected_generation) = {
             let mut map = self.last_sent.lock().await;
+            let Some((admin_phone, expected_gen)) =
+                self.resolve_owner_admin_snapshot(owner_phone_id, transport)
+            else {
+                tracing::debug!(
+                    error_type,
+                    owner_phone_id = owner_phone_id.unwrap_or(""),
+                    "Skipping admin alert because originating owner is inactive or ADMIN_PHONE is unset"
+                );
+                return;
+            };
             if let Some(last) = map.get(&cooldown_key)
                 && last.elapsed() < self.cooldown
             {
@@ -867,16 +1011,21 @@ impl AdminNotifier {
                 return;
             }
             map.insert(cooldown_key, Instant::now());
-        }
+            (admin_phone, expected_gen)
+        };
 
         let safe_detail: String = error_detail.chars().take(240).collect();
         let reply = OutboundReply::Text {
-            to: admin_phone.clone(),
+            to: admin_phone,
             body: format!("🚨 System Error [{error_type}]: {safe_detail}"),
         };
 
         let send_res = match owner_phone_id {
-            Some(owner) => transport.send_for_owner(owner, &reply).await,
+            Some(owner) => {
+                transport
+                    .send_for_owner_generation(owner, expected_generation, &reply)
+                    .await
+            }
             None => transport.send(&reply).await,
         };
         if let Err(err) = send_res {

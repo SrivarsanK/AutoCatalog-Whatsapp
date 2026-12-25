@@ -14,8 +14,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ai::{AiAssistant, AiTestOutcome, VerifiedProductSummary};
 use crate::catalog::{
-    CatalogError, MAX_CATALOG_ITEMS, Product, ProductInput, export_meta_commerce_csv,
-    export_sheet_csv, fetch_sheet_csv_safe, parse_catalog_csv, validate_product_input,
+    CatalogError, MAX_CATALOG_ITEMS, MAX_SHEET_CSV_BYTES, Product, ProductInput,
+    export_meta_commerce_csv, export_sheet_csv, fetch_sheet_csv_safe, parse_catalog_csv,
+    validate_product_input,
 };
 use crate::config::{Config, RunMode};
 use crate::http::{AppState, extract_client_ip, verify_token_constant_time};
@@ -29,7 +30,9 @@ use crate::whatsapp::{TransportKind, verify_and_test_send_whatsapp};
 
 const MAX_SETTINGS_BODY_BYTES: usize = 32 * 1024;
 const MAX_PRODUCT_BODY_BYTES: usize = 64 * 1024;
-const MAX_CSV_IMPORT_BODY_BYTES: usize = 2 * 1024 * 1024;
+// Allow 2x JSON-escaping headroom + envelope over MAX_SHEET_CSV_BYTES (2 MiB) so any valid
+// exported managed catalog CSV (<= 2 MiB) can always be restored in one Studio import call.
+const MAX_CSV_IMPORT_BODY_BYTES: usize = MAX_SHEET_CSV_BYTES * 2 + 64 * 1024;
 
 /// Shared runtime services for the Merchant Studio (WhatsApp Setup, Catalog CRUD, AI Assistant).
 pub struct StudioRuntime {
@@ -411,7 +414,8 @@ async fn update_whatsapp_settings_handler(
                     let dispatcher = dispatcher_prep.clone();
                     let activating_live_owner = transition.next_live
                         && (!transition.prev_live
-                            || transition.prev_phone_id != transition.next_phone_id);
+                            || transition.prev_phone_id != transition.next_phone_id
+                            || transition.credentials_changed);
                     let next_phone_id = transition.next_phone_id.clone();
                     async move {
                         if activating_live_owner && let Some(ref owner_pid) = next_phone_id {
@@ -426,7 +430,8 @@ async fn update_whatsapp_settings_handler(
                 move |transition, pending, publish| {
                     let activating_live_owner = transition.next_live
                         && (!transition.prev_live
-                            || transition.prev_phone_id != transition.next_phone_id);
+                            || transition.prev_phone_id != transition.next_phone_id
+                            || transition.credentials_changed);
                     let deactivating_live = transition.prev_live && !transition.next_live;
 
                     // Always run a fenced post-publication recovery scan whenever activating a
@@ -802,6 +807,16 @@ async fn create_catalog_item_handler(
             })),
         )
             .into_response(),
+        Err(Ok(StorageError::CatalogSizeExceeded(max))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Catalog export would exceed maximum supported size of {} MiB; shorten descriptions or remove unused items",
+                    max / (1024 * 1024)
+                )
+            })),
+        )
+            .into_response(),
         Err(Ok(StorageError::DuplicateSku(sku))) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("Product SKU `{sku}` already exists") })),
@@ -897,6 +912,16 @@ async fn update_catalog_item_handler(
         Err(Ok(StorageError::DuplicateSku(sku))) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("Target SKU `{sku}` already exists") })),
+        )
+            .into_response(),
+        Err(Ok(StorageError::CatalogSizeExceeded(max))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Catalog export would exceed maximum supported size of {} MiB; shorten descriptions or remove unused items",
+                    max / (1024 * 1024)
+                )
+            })),
         )
             .into_response(),
         Err(Ok(err)) => {
@@ -1094,6 +1119,18 @@ async fn sync_sheet_handler(
             )
                 .into_response();
         }
+        Err(StorageError::CatalogSizeExceeded(max)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!(
+                        "Synced catalog export exceeds maximum supported size of {} MiB",
+                        max / (1024 * 1024)
+                    )
+                })),
+            )
+                .into_response();
+        }
         Err(err) => {
             tracing::error!(error = %err, "Failed to atomically persist synced Google Sheet items and URL");
             return (
@@ -1136,6 +1173,19 @@ async fn import_csv_handler(
 ) -> Response {
     if let Err(resp) = authorize_studio(&state, &extensions, &headers, true, RateBucket::Standard) {
         return resp;
+    }
+
+    if req.csv.len() > MAX_SHEET_CSV_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "CSV exceeds maximum supported size of {} MiB",
+                    MAX_SHEET_CSV_BYTES / (1024 * 1024)
+                )
+            })),
+        )
+            .into_response();
     }
 
     let parsed = match parse_catalog_csv(&req.csv) {
@@ -1225,6 +1275,16 @@ async fn import_csv_handler(
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": format!("Import would exceed maximum catalog capacity of {max} distinct products")
+            })),
+        )
+            .into_response(),
+        Err(Ok(StorageError::CatalogSizeExceeded(max))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Import would exceed maximum catalog export size of {} MiB",
+                    max / (1024 * 1024)
+                )
             })),
         )
             .into_response(),

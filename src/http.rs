@@ -609,7 +609,7 @@ impl WebhookDispatcher {
             return;
         }
         let capacity = self.channel_capacity.max(claimed.len());
-        let (tx, mut rx) = mpsc::channel::<QueuedMessage>(capacity);
+        let (tx, rx) = mpsc::channel::<QueuedMessage>(capacity);
         let mut enqueued = 0usize;
         let mut failed_ids = Vec::new();
         for item in claimed {
@@ -628,7 +628,48 @@ impl WebhookDispatcher {
         }
         self.in_flight.fetch_add(enqueued, Ordering::SeqCst);
         queues.insert(sender.clone(), tx);
+        self.spawn_worker_loop(sender, rx);
+    }
 
+    /// Atomically install a replacement bounded worker for items that are ALREADY claimed in
+    /// `active_message_ids` and counted in `in_flight`, while holding `sender_queues` so no
+    /// concurrent successor recovery scan can interleave ahead of preserved successor items.
+    fn install_claimed_worker(
+        &self,
+        queues: &mut HashMap<String, mpsc::Sender<QueuedMessage>>,
+        sender: String,
+        already_claimed: Vec<QueuedMessage>,
+    ) {
+        if already_claimed.is_empty() {
+            queues.remove(&sender);
+            return;
+        }
+        let capacity = self.channel_capacity.max(already_claimed.len());
+        let (tx, rx) = mpsc::channel::<QueuedMessage>(capacity);
+        let mut enqueued = 0usize;
+        let mut failed_ids = Vec::new();
+        for item in already_claimed {
+            let msg_id = item.message_id.clone();
+            if tx.try_send(item).is_ok() {
+                enqueued += 1;
+            } else {
+                failed_ids.push(msg_id);
+            }
+        }
+        if !failed_ids.is_empty() {
+            let failed_count = failed_ids.len();
+            self.release_active_messages(failed_ids);
+            self.finish_in_flight(failed_count);
+        }
+        if enqueued == 0 {
+            queues.remove(&sender);
+            return;
+        }
+        queues.insert(sender.clone(), tx);
+        self.spawn_worker_loop(sender, rx);
+    }
+
+    fn spawn_worker_loop(&self, sender: String, mut rx: mpsc::Receiver<QueuedMessage>) {
         let dispatcher = self.clone();
         tokio::spawn(async move {
             let recovery_gap = dispatcher.bot.recovery_send_interval();
@@ -814,11 +855,11 @@ impl WebhookDispatcher {
 
                 if let Some(reason) = halt_reason {
                     // Mark (owner, sender) halted (transferring any CompletionWrite obligation
-                    // even when an earlier PendingReplay halt already existed for this owner),
-                    // drop its in-memory queue under lock, preserve any messages already queued
-                    // for a different active owner, and spawn recovery only if none is running.
-                    let mut dropped = 1usize;
-                    let mut drained_ids = vec![msg.message_id.clone()];
+                    // even when an earlier PendingReplay halt already existed for this owner).
+                    // Atomically transfer any already-queued successor-owner messages into a
+                    // replacement worker while STILL holding `sender_queues` (keeping their claims
+                    // and FIFO position intact) so no concurrent successor scan can reorder them.
+                    let mut same_owner_ids = vec![msg.message_id.clone()];
                     let mut other_owner_items: Vec<QueuedMessage> = Vec::new();
                     let halt_key = (msg.owner_phone_id.clone(), sender.clone());
                     let newly_halted = {
@@ -848,27 +889,29 @@ impl WebhookDispatcher {
                                 halted.entry(halt_key).or_insert(None);
                             }
                         }
-                        queues.remove(&sender);
+                        drop(halted);
+
                         while let Ok(drained) = rx.try_recv() {
-                            drained_ids.push(drained.message_id.clone());
                             if drained.owner_phone_id != msg.owner_phone_id {
                                 other_owner_items.push(drained);
+                            } else {
+                                same_owner_ids.push(drained.message_id);
                             }
-                            dropped += 1;
+                        }
+                        if other_owner_items.is_empty() {
+                            queues.remove(&sender);
+                        } else {
+                            dispatcher.install_claimed_worker(
+                                &mut queues,
+                                sender.clone(),
+                                other_owner_items,
+                            );
                         }
                         !existed
                     };
-                    dispatcher.release_active_messages(drained_ids);
-                    dispatcher.finish_in_flight(dropped);
-                    for other in other_owner_items {
-                        dispatcher.dispatch_with_context(
-                            other.message_id,
-                            other.owner_phone_id,
-                            other.sender,
-                            other.text,
-                            other.context,
-                        );
-                    }
+                    let same_owner_dropped = same_owner_ids.len();
+                    dispatcher.release_active_messages(same_owner_ids);
+                    dispatcher.finish_in_flight(same_owner_dropped);
                     if newly_halted {
                         let recovery_dispatcher = dispatcher.clone();
                         let owner_phone_id = msg.owner_phone_id;
@@ -1310,24 +1353,34 @@ impl WebhookDispatcher {
                             .sender_queues
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        // Re-verify under `sender_queues` lock after the intake-lock and SQLite
-                        // awaits: never replace an active worker installed for another owner and
-                        // never spawn recovery if this owner became inactive or fenced in the meantime.
+                        let mut halted = self
+                            .halted_senders
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        // Re-verify under `sender_queues -> halted_senders` locks after the intake
+                        // lock and SQLite awaits: if a late CompletionWrite obligation arrived
+                        // (for either `has_more` state), an active worker exists, this owner became
+                        // inactive, or fenced recovery restarted, return without starting a worker.
+                        let has_completion_obligation = halted
+                            .get(&halt_key)
+                            .and_then(|slot| slot.as_ref())
+                            .is_some();
                         let existing_live_worker =
                             queues.get(&sender).is_some_and(|tx| !tx.is_closed());
                         let owner_still_active =
                             self.transport.check_owner_active(&owner_phone_id).is_ok();
                         let replaying = self.is_startup_replaying();
-                        if existing_live_worker || !owner_still_active || replaying {
+                        if has_completion_obligation
+                            || existing_live_worker
+                            || !owner_still_active
+                            || replaying
+                        {
                             false
                         } else {
                             if !has_more {
-                                let mut halted = self
-                                    .halted_senders
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 halted.remove(&halt_key);
                             }
+                            drop(halted);
                             self.insert_and_spawn_worker(&mut queues, sender.clone(), batch);
                             true
                         }
@@ -2852,6 +2905,84 @@ mod tests {
             1,
             "transferred CompletionWrite must finalize row without resending already-delivered reply"
         );
+        dispatcher.shutdown_recovery();
+    }
+
+    #[tokio::test]
+    async fn predecessor_halt_atomically_transfers_successor_queue_in_fifo_order() {
+        let storage = StateStore::open(":memory:").expect("sqlite");
+        let bot = Arc::new(BotEngine::new(
+            Arc::new(CatalogStore::bundled(300)),
+            storage.clone(),
+            Arc::new(AdminNotifier::new(None)),
+            KeyedLimiter::per_minute(60),
+            ReplyMode::TextCard,
+            None,
+        ));
+        let transport = Arc::new(MemoryTransport::new());
+        let dispatcher = WebhookDispatcher::new(bot, storage.clone(), transport.clone(), 4);
+
+        assert!(
+            storage
+                .enqueue_webhook_message("wamid.succ.1", "phone_new", "919777666555", "hi", 86_400)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .enqueue_webhook_message(
+                    "wamid.succ.2",
+                    "phone_new",
+                    "919777666555",
+                    "hindi",
+                    86_400
+                )
+                .await
+                .unwrap()
+        );
+
+        // Pre-claim successor items (exactly as predecessor worker's channel holds them) and
+        // install via `install_claimed_worker` under `sender_queues` lock.
+        {
+            let mut active = dispatcher.active_message_ids.lock().expect("active lock");
+            assert!(active.insert("wamid.succ.1".to_owned()));
+            assert!(active.insert("wamid.succ.2".to_owned()));
+        }
+        dispatcher.in_flight.fetch_add(2, Ordering::SeqCst);
+        {
+            let mut queues = dispatcher.sender_queues.lock().expect("queues lock");
+            dispatcher.install_claimed_worker(
+                &mut queues,
+                "919777666555".to_owned(),
+                vec![
+                    QueuedMessage {
+                        message_id: "wamid.succ.1".to_owned(),
+                        owner_phone_id: "phone_new".to_owned(),
+                        sender: "919777666555".to_owned(),
+                        text: "hi".to_owned(),
+                        context: DispatchContext::Recovered,
+                    },
+                    QueuedMessage {
+                        message_id: "wamid.succ.2".to_owned(),
+                        owner_phone_id: "phone_new".to_owned(),
+                        sender: "919777666555".to_owned(),
+                        text: "hindi".to_owned(),
+                        context: DispatchContext::Recovered,
+                    },
+                ],
+            );
+            assert!(queues.contains_key("919777666555"));
+        }
+
+        assert!(dispatcher.drain(Duration::from_secs(3)).await);
+        assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+        let replies = transport.take_replies();
+        assert_eq!(replies.len(), 2);
+        // Reply 0 must be English welcome ("hi"), Reply 1 must be Hindi switch ("hindi") in strict FIFO!
+        let r0 = serde_json::to_string(&replies[0]).expect("json r0");
+        let r1 = serde_json::to_string(&replies[1]).expect("json r1");
+        assert!(r0.contains("Welcome") || r0.contains("Catalog"));
+        assert!(r1.contains("हिंदी"));
         dispatcher.shutdown_recovery();
     }
 }
