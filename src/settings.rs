@@ -404,6 +404,13 @@ impl RuntimeSettings {
             .clone()
     }
 
+    /// Atomically read `run_mode` and `WhatsAppSettingsSnapshot` under one read lock so callers
+    /// evaluating live transport authority + credentials never observe a split across a pause.
+    pub fn whatsapp_authority_snapshot(&self) -> (RunMode, WhatsAppSettingsSnapshot) {
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        (guard.run_mode, guard.whatsapp.clone())
+    }
+
     pub fn ai_snapshot(&self) -> AiSettingsSnapshot {
         self.inner
             .read()

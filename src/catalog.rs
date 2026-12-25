@@ -874,16 +874,9 @@ pub fn export_sheet_csv(products: &[Product]) -> Result<String, CatalogError> {
     .map_err(|e| CatalogError::Parse(e.to_string()))?;
 
     for p in products {
-        let price_str = p
-            .price
-            .map(|v| {
-                if v.fract().abs() < 1e-6 {
-                    format!("{}", v.round() as i64)
-                } else {
-                    format!("{v:.2}")
-                }
-            })
-            .unwrap_or_default();
+        // Preserve lossless numeric precision for re-importable data export (including small
+        // decimals such as 0.001 or 1e-7); presentation formatting stays in `formatted_price()`.
+        let price_str = p.price.map(|v| v.to_string()).unwrap_or_default();
         let stock_str = p.stock.map(|s| s.to_string()).unwrap_or_default();
 
         wtr.write_record([
@@ -1379,7 +1372,7 @@ mod tests {
                 category: "Apparel".to_owned(),
                 description: "Regular description".to_owned(),
                 keywords: "kurti".to_owned(),
-                price: Some(449.5),
+                price: Some(0.001),
                 currency: "INR".to_owned(),
                 stock: Some(10),
                 image_url: None,
@@ -1394,7 +1387,7 @@ mod tests {
         assert!(exported.contains("''+LITERAL"));
 
         // Re-importing exported CSV (with explicit `autocatalog_escaped_v1` header) restores exact
-        // original SKUs and fields without drift!
+        // original SKUs, fields, and sub-cent decimal prices without rounding drift!
         assert!(
             exported
                 .lines()
@@ -1410,6 +1403,7 @@ mod tests {
         assert_eq!(reimported[0].description, "'+LITERAL");
         assert_eq!(reimported[0].keywords, "-tag");
         assert_eq!(reimported[1].sku, "SKU-101");
+        assert_eq!(reimported[1].price, Some(0.001));
 
         // Ordinary CSV / Google Sheets WITHOUT `autocatalog_escaped_v1` MUST preserve literal
         // apostrophe-prefixed SKUs (e.g. `'+ABC` alongside `+ABC`) untouched!

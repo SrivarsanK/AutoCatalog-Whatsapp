@@ -369,10 +369,12 @@ impl DynamicWhatsAppTransport {
         &self,
         expected_owner_phone_id: Option<&str>,
     ) -> Result<Arc<MetaCloudTransport>, TransportError> {
-        if self.settings.effective_transport_kind() != TransportKind::MetaCloud {
+        let (run_mode, snap) = self.settings.whatsapp_authority_snapshot();
+        if run_mode == crate::config::RunMode::SimulatorOnly
+            || snap.effective_transport_kind() != TransportKind::MetaCloud
+        {
             return Err(TransportError::LiveDeliveryPaused);
         }
-        let snap = self.settings.whatsapp_snapshot();
         let phone_id = snap.phone_id.ok_or(TransportError::LiveDeliveryPaused)?;
         if let Some(expected) = expected_owner_phone_id
             && (expected.is_empty() || expected != phone_id)
@@ -428,10 +430,12 @@ impl WhatsAppTransport for DynamicWhatsAppTransport {
     }
 
     fn check_owner_active(&self, owner_phone_id: &str) -> Result<(), TransportError> {
-        if self.settings.effective_transport_kind() != TransportKind::MetaCloud {
+        let (run_mode, snap) = self.settings.whatsapp_authority_snapshot();
+        if run_mode == crate::config::RunMode::SimulatorOnly
+            || snap.effective_transport_kind() != TransportKind::MetaCloud
+        {
             return Err(TransportError::LiveDeliveryPaused);
         }
-        let snap = self.settings.whatsapp_snapshot();
         let active_phone_id = snap.phone_id.ok_or(TransportError::LiveDeliveryPaused)?;
         if owner_phone_id.is_empty() || owner_phone_id != active_phone_id {
             return Err(TransportError::OwnerMismatch {

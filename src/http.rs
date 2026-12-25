@@ -535,13 +535,12 @@ impl WebhookDispatcher {
                     return;
                 }
             }
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
             match tx.try_send(item.clone()) {
-                Ok(()) => {
-                    self.in_flight.fetch_add(1, Ordering::SeqCst);
-                    return;
-                }
+                Ok(()) => return,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     self.release_active_message(&item.message_id);
+                    self.finish_in_flight(1);
                     // Row is already durably pending in SQLite: halt this (owner, sender) and
                     // schedule bounded FIFO replay once in-flight items drain.
                     let newly_halted = {
@@ -575,6 +574,7 @@ impl WebhookDispatcher {
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.release_active_message(&item.message_id);
+                    self.finish_in_flight(1);
                     // Worker exited cleanly; fall through to spawn a fresh bounded worker.
                 }
             }
@@ -927,17 +927,17 @@ impl WebhookDispatcher {
                     return SingleDispatchAttempt::AlreadyActive;
                 }
             }
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
             match tx.try_send(item.clone()) {
-                Ok(()) => {
-                    self.in_flight.fetch_add(1, Ordering::SeqCst);
-                    SingleDispatchAttempt::Dispatched
-                }
+                Ok(()) => SingleDispatchAttempt::Dispatched,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     self.release_active_message(&item.message_id);
+                    self.finish_in_flight(1);
                     SingleDispatchAttempt::ChannelFull(tx)
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.release_active_message(&item.message_id);
+                    self.finish_in_flight(1);
                     self.insert_and_spawn_worker(&mut queues, sender, vec![item]);
                     SingleDispatchAttempt::Dispatched
                 }
@@ -1222,27 +1222,41 @@ impl WebhookDispatcher {
             }
 
             // Serialize inactive-exit cleanup under the `halted_senders` lock against concurrent
-            // reactivation: only remove `halt_key` and exit if NO fenced recovery is active AND
-            // `owner_phone_id` is still inactive while holding `halted_senders`.
-            let should_exit_inactive = {
+            // reactivation AND any late CompletionWrite transferred by an exiting worker: only
+            // remove `halt_key` and exit if NO completion obligation exists, NO fenced recovery is
+            // active, and `owner_phone_id` is still inactive while holding `halted_senders`.
+            enum InactiveExitCheck {
+                Exit,
+                FlushCompletion,
+                Continue,
+            }
+            let exit_check = {
                 let mut halted = self
                     .halted_senders
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !self.is_startup_replaying()
+                if halted
+                    .get(&halt_key)
+                    .and_then(|slot| slot.as_ref())
+                    .is_some()
+                {
+                    InactiveExitCheck::FlushCompletion
+                } else if !self.is_startup_replaying()
                     && self
                         .transport
                         .check_owner_active(&owner_phone_id)
                         .is_err_and(|err| err.is_deferred_ownership())
                 {
                     halted.remove(&halt_key);
-                    true
+                    InactiveExitCheck::Exit
                 } else {
-                    false
+                    InactiveExitCheck::Continue
                 }
             };
-            if should_exit_inactive {
-                return;
+            match exit_check {
+                InactiveExitCheck::Exit => return,
+                InactiveExitCheck::FlushCompletion => continue,
+                InactiveExitCheck::Continue => {}
             }
             if self.is_startup_replaying() {
                 continue;
@@ -1291,25 +1305,41 @@ impl WebhookDispatcher {
                             context: DispatchContext::Recovered,
                         })
                         .collect();
-                    {
+                    let published = {
                         let mut queues = self
                             .sender_queues
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if !has_more {
-                            let mut halted = self
-                                .halted_senders
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            halted.remove(&halt_key);
+                        // Re-verify under `sender_queues` lock after the intake-lock and SQLite
+                        // awaits: never replace an active worker installed for another owner and
+                        // never spawn recovery if this owner became inactive or fenced in the meantime.
+                        let existing_live_worker =
+                            queues.get(&sender).is_some_and(|tx| !tx.is_closed());
+                        let owner_still_active =
+                            self.transport.check_owner_active(&owner_phone_id).is_ok();
+                        let replaying = self.is_startup_replaying();
+                        if existing_live_worker || !owner_still_active || replaying {
+                            false
+                        } else {
+                            if !has_more {
+                                let mut halted = self
+                                    .halted_senders
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                halted.remove(&halt_key);
+                            }
+                            self.insert_and_spawn_worker(&mut queues, sender.clone(), batch);
+                            true
                         }
-                        self.insert_and_spawn_worker(&mut queues, sender.clone(), batch);
-                    }
+                    };
 
                     drop(intake_guard);
                     drop(sender_lock);
                     self.cleanup_sender_intake_lock(&sender);
 
+                    if !published {
+                        continue;
+                    }
                     if !has_more {
                         tracing::info!(
                             replayed_count,
@@ -1733,6 +1763,9 @@ impl WebhookDispatcher {
                 }
             };
             if should_rescan {
+                // Reset cursor to 0 because SQLite can reuse pruned implicit rowids;
+                // `active_message_ids` + `load_pending_message_by_id` guarantee zero duplicates.
+                after_rowid = 0;
                 continue 'rescan;
             }
             break 'rescan;
