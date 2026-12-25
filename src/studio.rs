@@ -27,7 +27,7 @@ use crate::settings::{
     AiSettingsPatch, RuntimeSettings, SettingsError, WhatsAppSettingsPatch, validate_phone_number,
 };
 use crate::storage::{CatalogSnapshot, StorageError};
-use crate::whatsapp::{TransportKind, verify_and_test_send_whatsapp};
+use crate::whatsapp::{TransportKind, verify_and_test_send_whatsapp_checked};
 
 const MAX_SETTINGS_BODY_BYTES: usize = 32 * 1024;
 const MAX_PRODUCT_BODY_BYTES: usize = 64 * 1024;
@@ -635,24 +635,51 @@ async fn whatsapp_test_send_handler(
         .take(512)
         .collect();
 
-    let report = verify_and_test_send_whatsapp(
+    let api_version = snap.meta_api_version;
+    let report = verify_and_test_send_whatsapp_checked(
         &state.studio.http_client,
         &state.config.meta_api_base,
-        &snap.meta_api_version,
+        &api_version,
         &phone_id,
         &wa_token,
         recipient.as_deref(),
         &body_text,
+        || {
+            // Re-verify that the exact selected credentials remain active in Studio before
+            // starting the Step 2 message POST (deliberately NOT rejecting automation pause
+            // `live_mode == false`, since authorized admin tests remain allowed while paused).
+            let (cur_run_mode, cur_snap) = state.studio.settings.whatsapp_authority_snapshot();
+            let creds_still_selected = cur_run_mode != RunMode::SimulatorOnly
+                && cur_snap.phone_id.as_deref() == Some(phone_id.as_str())
+                && cur_snap.meta_api_version == api_version
+                && cur_snap
+                    .wa_token
+                    .as_ref()
+                    .is_some_and(|tok| verify_token_constant_time(tok.expose(), wa_token.expose()));
+            if creds_still_selected {
+                Ok(())
+            } else {
+                Err(
+                    "WhatsApp credentials were rotated or cleared while verifying; aborted test message before sending."
+                        .to_owned(),
+                )
+            }
+        },
     )
     .await;
 
-    let _ = state
-        .studio
-        .settings
-        .record_whatsapp_test(&state.storage, report.summary.clone())
-        .await;
+    // Avoid polluting newly rotated credentials with a stale test status from superseded creds.
+    if !report.credentials_changed {
+        let _ = state
+            .studio
+            .settings
+            .record_whatsapp_test(&state.storage, report.summary.clone())
+            .await;
+    }
 
-    let status = if report.ok {
+    let status = if report.credentials_changed {
+        StatusCode::CONFLICT
+    } else if report.ok {
         StatusCode::OK
     } else {
         StatusCode::BAD_GATEWAY

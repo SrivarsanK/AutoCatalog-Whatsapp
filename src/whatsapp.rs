@@ -598,6 +598,8 @@ pub struct MetaTestSendReport {
     pub verified_connection: bool,
     pub api_accepted: bool,
     pub message_sent: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub credentials_changed: bool,
     pub api_version: String,
     pub phone_id: String,
     pub verify_http_status: u16,
@@ -620,6 +622,36 @@ pub async fn verify_and_test_send_whatsapp(
     recipient: Option<&str>,
     message_body: &str,
 ) -> MetaTestSendReport {
+    verify_and_test_send_whatsapp_checked(
+        client,
+        meta_api_base,
+        api_version,
+        phone_id,
+        wa_token,
+        recipient,
+        message_body,
+        || Ok(()),
+    )
+    .await
+}
+
+/// Same as `verify_and_test_send_whatsapp`, invoking `before_send` immediately BEFORE the Step 2
+/// `POST /{version}/{phone_id}/messages` request so rotating or clearing Studio credentials during
+/// Step 1 verification cleanly aborts the send without starting a POST with superseded credentials.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_and_test_send_whatsapp_checked<F>(
+    client: &reqwest::Client,
+    meta_api_base: &str,
+    api_version: &str,
+    phone_id: &str,
+    wa_token: &SecretString,
+    recipient: Option<&str>,
+    message_body: &str,
+    before_send: F,
+) -> MetaTestSendReport
+where
+    F: FnOnce() -> Result<(), String>,
+{
     let base = meta_api_base.trim_end_matches('/');
     let version = api_version.trim_matches('/');
 
@@ -665,6 +697,7 @@ pub async fn verify_and_test_send_whatsapp(
                 verified_connection: false,
                 api_accepted: false,
                 message_sent: false,
+                credentials_changed: false,
                 api_version: version.to_owned(),
                 phone_id: phone_id.to_owned(),
                 verify_http_status: 0,
@@ -699,6 +732,7 @@ pub async fn verify_and_test_send_whatsapp(
             verified_connection,
             api_accepted: false,
             message_sent: false,
+            credentials_changed: false,
             api_version: version.to_owned(),
             phone_id: phone_id.to_owned(),
             verify_http_status: verify_status,
@@ -717,6 +751,7 @@ pub async fn verify_and_test_send_whatsapp(
             verified_connection: false,
             api_accepted: false,
             message_sent: false,
+            credentials_changed: false,
             api_version: version.to_owned(),
             phone_id: phone_id.to_owned(),
             verify_http_status: verify_status,
@@ -727,6 +762,24 @@ pub async fn verify_and_test_send_whatsapp(
             summary: format!(
                 "Meta Graph API credential verification failed (HTTP {verify_status}); test message was not sent"
             ),
+        };
+    }
+
+    if let Err(reason) = before_send() {
+        return MetaTestSendReport {
+            ok: false,
+            verified_connection: true,
+            api_accepted: false,
+            message_sent: false,
+            credentials_changed: true,
+            api_version: version.to_owned(),
+            phone_id: phone_id.to_owned(),
+            verify_http_status: verify_status,
+            send_http_status: None,
+            phone_profile,
+            message_id: None,
+            meta_error: Some(json!({ "message": reason })),
+            summary: reason,
         };
     }
 
@@ -771,6 +824,7 @@ pub async fn verify_and_test_send_whatsapp(
                     verified_connection: true,
                     api_accepted: true,
                     message_sent: has_msg_id,
+                    credentials_changed: false,
                     api_version: version.to_owned(),
                     phone_id: phone_id.to_owned(),
                     verify_http_status: verify_status,
@@ -787,6 +841,7 @@ pub async fn verify_and_test_send_whatsapp(
                     verified_connection: true,
                     api_accepted: false,
                     message_sent: false,
+                    credentials_changed: false,
                     api_version: version.to_owned(),
                     phone_id: phone_id.to_owned(),
                     verify_http_status: verify_status,
@@ -807,6 +862,7 @@ pub async fn verify_and_test_send_whatsapp(
                 verified_connection: true,
                 api_accepted: false,
                 message_sent: false,
+                credentials_changed: false,
                 api_version: version.to_owned(),
                 phone_id: phone_id.to_owned(),
                 verify_http_status: verify_status,

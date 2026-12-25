@@ -2690,6 +2690,156 @@ async fn deleting_from_oversized_inherited_sheet_rejects_without_initializing_sq
     );
 }
 
+#[tokio::test]
+async fn test_send_aborts_before_post_when_credentials_rotate_during_verification() {
+    let verify_entered = Arc::new(tokio::sync::Notify::new());
+    let verify_release = Arc::new(tokio::sync::Notify::new());
+    let post_hits = Arc::new(AtomicUsize::new(0));
+
+    let ve = Arc::clone(&verify_entered);
+    let vr = Arc::clone(&verify_release);
+    let ph = Arc::clone(&post_hits);
+
+    let meta_mock = Router::new()
+        .route(
+            "/v22.0/{phone_id}",
+            get(move || {
+                let ve = Arc::clone(&ve);
+                let vr = Arc::clone(&vr);
+                async move {
+                    ve.notify_one();
+                    vr.notified().await;
+                    (
+                        StatusCode::OK,
+                        JsonResponse(json!({
+                            "display_phone_number": "+91 98765 43210",
+                            "verified_name": "Shop Old",
+                            "quality_rating": "GREEN"
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v22.0/{phone_id}/messages",
+            post(move || {
+                let ph = Arc::clone(&ph);
+                async move {
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        JsonResponse(json!({ "messages": [{ "id": "wamid.test.ok" }] })),
+                    )
+                }
+            }),
+        );
+    let meta_base = spawn_mock_server(meta_mock).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "false"),
+        ("SIMULATOR_ENABLED", "true"),
+        ("ALLOW_DRY_RUN_TRANSPORT", "true"),
+        ("ALLOW_INSECURE_META_API_BASE", "true"),
+        ("META_API_BASE", &meta_base),
+        ("APP_SECRET", "test-app-secret"),
+        ("VERIFY_TOKEN", "test-verify-token"),
+        ("PHONE_ID", "100111"),
+        ("WA_TOKEN", "test-wa-token-old"),
+        ("ADMIN_DASHBOARD_TOKEN", "test-send-tok"),
+        ("DB_PATH", ":memory:"),
+    ]);
+    let app = build_router(build_app_state(cfg).expect("state"));
+
+    // Start test-send with recipient while Step 1 GET profile verification pauses at barrier.
+    let app_req = app.clone();
+    let test_task = tokio::spawn(async move {
+        app_req
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/whatsapp/test-send")
+                    .header("x-admin-token", "test-send-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "to": "919876543210", "message": "hello" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+
+    verify_entered.notified().await;
+
+    // Rotate WA_TOKEN while Step 1 is in flight -> Step 2 POST /messages MUST NOT fire!
+    let rotate_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings/whatsapp")
+                .header("x-admin-token", "test-send-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "wa_token": "test-wa-token-new" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
+
+    verify_release.notify_one();
+    let test_resp = test_task.await.expect("join test-send");
+    assert_eq!(test_resp.status(), StatusCode::CONFLICT);
+    let report = body_json(test_resp).await;
+    assert_eq!(report["credentials_changed"], true);
+    assert_eq!(report["message_sent"], false);
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        0,
+        "rotated credentials must abort test-send before POST /messages"
+    );
+
+    // Pausing live_mode (without rotating credentials) MUST still allow deliberate admin test-send.
+    let app_req2 = app.clone();
+    let test_task2 = tokio::spawn(async move {
+        app_req2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/whatsapp/test-send")
+                    .header("x-admin-token", "test-send-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "to": "919876543210", "message": "paused ok" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    verify_entered.notified().await;
+    let pause_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings/whatsapp")
+                .header("x-admin-token", "test-send-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "live_mode": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+    verify_release.notify_one();
+    let test_resp2 = test_task2.await.expect("join test-send 2");
+    assert_eq!(test_resp2.status(), StatusCode::OK);
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+}
+
 #[derive(Clone)]
 struct JsonResponse(Value);
 

@@ -211,6 +211,8 @@ pub struct WebhookDispatcher {
     shutdown_tx: Arc<watch::Sender<bool>>,
     in_flight: Arc<AtomicUsize>,
     drained: Arc<Notify>,
+    #[cfg(test)]
+    test_active_overlap_notify: Arc<Notify>,
 }
 
 impl WebhookDispatcher {
@@ -253,6 +255,8 @@ impl WebhookDispatcher {
             shutdown_tx: Arc::new(shutdown_tx),
             in_flight: Arc::new(AtomicUsize::new(0)),
             drained: Arc::new(Notify::new()),
+            #[cfg(test)]
+            test_active_overlap_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -1083,6 +1087,8 @@ impl WebhookDispatcher {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains(msg_id);
             if is_active {
+                #[cfg(test)]
+                self.test_active_overlap_notify.notify_waiters();
                 drop(intake_guard);
                 drop(sender_lock);
                 self.cleanup_sender_intake_lock(sender);
@@ -3266,12 +3272,14 @@ mod tests {
         }
 
         // Wait until worker is actively mid-send on M1 (with M2 still queued behind it!), then
-        // start overlapping `resume_pending` BEFORE releasing the deferring worker!
+        // start overlapping `resume_pending` and deterministically await the checkpoint where
+        // recovery observes M1 in `active_message_ids` BEFORE releasing the deferring worker!
         transport.in_send.notified().await;
         transport.active.store(true, Ordering::SeqCst);
+        let overlap_observed = dispatcher.test_active_overlap_notify.notified();
         let d_resume = dispatcher.clone();
         let resume_handle = tokio::spawn(async move { d_resume.resume_pending("phone_ovl").await });
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        overlap_observed.await;
         transport.release_send.notify_one();
 
         let resumed = resume_handle
