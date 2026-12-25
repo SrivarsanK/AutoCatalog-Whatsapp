@@ -731,7 +731,30 @@
 
   const MAX_SIMULATOR_BODY_BYTES = 262144;
 
+  function formatSandboxPrice(val) {
+    if (val == null || !Number.isFinite(val)) return "";
+    const s = String(val);
+    if (!/[eE]/.test(s)) return s;
+    if (Math.abs(val) < 1) {
+      return val.toFixed(20).replace(/\.?0+$/, "");
+    }
+    return s;
+  }
+
+  function decodeCsvFormulaNeutralizationClient(cell) {
+    const trimmed = String(cell || "").trim();
+    if (trimmed.startsWith("'")) {
+      const rest = trimmed.slice(1);
+      const afterQuotes = rest.replace(/^'+/, "");
+      if (afterQuotes.length > 0 && ["=", "+", "-", "@", "\t", "\r"].includes(afterQuotes[0])) {
+        return rest;
+      }
+    }
+    return trimmed;
+  }
+
   function serializeSandboxCatalogCsv(items) {
+    // Omit `autocatalog_escaped_v1` header so `/api/simulate` reads literal sandbox SKUs unchanged.
     const header = "sku,name,category,description,keywords,price,currency,stock,image_url,upi_link";
     const lines = [header];
     for (const p of items) {
@@ -742,7 +765,7 @@
           p.category,
           p.description,
           p.keywords,
-          p.price == null ? "" : p.price,
+          formatSandboxPrice(p.price),
           p.currency || "INR",
           p.stock == null ? "" : p.stock,
           p.image_url || "",
@@ -1163,11 +1186,16 @@
       throw new Error("CSV header must contain a `name` (or `title` / `product_name`) column.");
     }
 
+    const decodeEscapes = headers.includes("autocatalog_escaped_v1");
     const get = (r, idx) => (idx >= 0 && idx < r.length ? String(r[idx] || "").trim() : "");
+    const getText = (r, idx) => {
+      const val = get(r, idx);
+      return decodeEscapes ? decodeCsvFormulaNeutralizationClient(val) : val;
+    };
     const items = [];
     for (let i = 1; i < rows.length; i += 1) {
       const r = rows[i];
-      const name = get(r, idxName);
+      const name = getText(r, idxName);
       if (!name) continue;
       const rawPrice = get(r, idxPrice);
       let price = null;
@@ -1201,13 +1229,13 @@
         }
       }
       items.push({
-        sku: get(r, idxSku),
+        sku: getText(r, idxSku),
         name,
-        category: get(r, idxCat),
-        description: get(r, idxDesc),
-        keywords: get(r, idxKw),
+        category: getText(r, idxCat),
+        description: getText(r, idxDesc),
+        keywords: getText(r, idxKw),
         price,
-        currency: get(r, idxCur) || "INR",
+        currency: getText(r, idxCur) || "INR",
         stock,
         image_url: get(r, idxImg) || null,
         upi_link: get(r, idxUpi) || null,

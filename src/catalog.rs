@@ -853,7 +853,9 @@ pub fn export_meta_commerce_csv(
     String::from_utf8(bytes).map_err(|e| CatalogError::Parse(e.to_string()))
 }
 
-/// Export products in AutoCatalog Google Sheets CSV schema.
+/// Export products in AutoCatalog Google Sheets CSV schema with explicit `autocatalog_escaped_v1`
+/// format marker header so CWE-1236 spreadsheet formula escapes round-trip cleanly without altering
+/// literal apostrophes in ordinary third-party CSVs or existing merchant Google Sheets.
 pub fn export_sheet_csv(products: &[Product]) -> Result<String, CatalogError> {
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
@@ -867,6 +869,7 @@ pub fn export_sheet_csv(products: &[Product]) -> Result<String, CatalogError> {
         "stock",
         "image_url",
         "upi_link",
+        "autocatalog_escaped_v1",
     ])
     .map_err(|e| CatalogError::Parse(e.to_string()))?;
 
@@ -894,6 +897,7 @@ pub fn export_sheet_csv(products: &[Product]) -> Result<String, CatalogError> {
             stock_str.as_str(),
             p.image_url.as_deref().unwrap_or(""),
             p.upi_link.as_deref().unwrap_or(""),
+            "",
         ])
         .map_err(|e| CatalogError::Parse(e.to_string()))?;
     }
@@ -987,21 +991,33 @@ pub fn parse_catalog_csv(raw_csv: &str) -> Result<Vec<Product>, CatalogError> {
             .to_owned()
     };
 
+    // Only decode CWE-1236 formula escapes when the explicit `autocatalog_escaped_v1` header
+    // marker is present so ordinary supplier CSVs and existing Google Sheets retain literal
+    // apostrophe-prefixed SKUs (e.g. `'+ABC` alongside `+ABC`) unchanged!
+    let decode_formula_escapes = col_idx.contains_key("autocatalog_escaped_v1");
+    let maybe_decode = |raw: String| -> String {
+        if decode_formula_escapes {
+            decode_csv_formula_neutralization(&raw)
+        } else {
+            raw
+        }
+    };
+
     let mut products = Vec::new();
     for result in reader.records() {
         let record = result.map_err(|e| CatalogError::Parse(e.to_string()))?;
-        let sku = decode_csv_formula_neutralization(&get_field(&record, "sku"));
-        let name = decode_csv_formula_neutralization(&get_field(&record, "name"));
+        let sku = maybe_decode(get_field(&record, "sku"));
+        let name = maybe_decode(get_field(&record, "name"));
         if sku.is_empty() && name.is_empty() {
             continue;
         }
 
-        let category = decode_csv_formula_neutralization(&get_field(&record, "category"));
-        let description = decode_csv_formula_neutralization(&get_field(&record, "description"));
-        let keywords = decode_csv_formula_neutralization(&get_field(&record, "keywords"));
+        let category = maybe_decode(get_field(&record, "category"));
+        let description = maybe_decode(get_field(&record, "description"));
+        let keywords = maybe_decode(get_field(&record, "keywords"));
         let price = parse_price(&get_field(&record, "price"));
         let currency = {
-            let c = decode_csv_formula_neutralization(&get_field(&record, "currency"));
+            let c = maybe_decode(get_field(&record, "currency"));
             if c.is_empty() { "INR".to_owned() } else { c }
         };
         let stock = parse_stock(&get_field(&record, "stock"));
@@ -1242,6 +1258,16 @@ fn parse_price(raw: &str) -> Option<f64> {
     } else {
         trimmed
     };
+    // Try direct numeric parsing first (preserving scientific notation like `1e-7` as well as
+    // standard decimal values like `.50`, `499.`, and `1,250.50`) before falling back to unit
+    // stripping for strings such as `499/-` or `499 rupees`.
+    let no_commas = stripped.replace(',', "");
+    if let Ok(v) = no_commas.trim().parse::<f64>()
+        && v.is_finite()
+        && v >= 0.0
+    {
+        return Some(v);
+    }
     let cleaned: String = stripped
         .chars()
         .filter(|c| c.is_ascii_digit() || *c == '.')
@@ -1367,7 +1393,15 @@ mod tests {
         assert!(exported.contains("'=SUM(A1:A2)"));
         assert!(exported.contains("''+LITERAL"));
 
-        // Re-importing exported CSV restores exact original SKUs and fields without drift!
+        // Re-importing exported CSV (with explicit `autocatalog_escaped_v1` header) restores exact
+        // original SKUs and fields without drift!
+        assert!(
+            exported
+                .lines()
+                .next()
+                .unwrap()
+                .contains("autocatalog_escaped_v1")
+        );
         let reimported = parse_catalog_csv(&exported).expect("reimport csv");
         assert_eq!(reimported.len(), 2);
         assert_eq!(reimported[0].sku, "+ABC");
@@ -1377,11 +1411,21 @@ mod tests {
         assert_eq!(reimported[0].keywords, "-tag");
         assert_eq!(reimported[1].sku, "SKU-101");
 
-        // Price parser handles compact currency prefixes and leading/trailing decimal forms.
+        // Ordinary CSV / Google Sheets WITHOUT `autocatalog_escaped_v1` MUST preserve literal
+        // apostrophe-prefixed SKUs (e.g. `'+ABC` alongside `+ABC`) untouched!
+        let ordinary_csv = "sku,name\n+ABC,First\n'+ABC,Second\n";
+        let ordinary = parse_catalog_csv(ordinary_csv).expect("ordinary csv");
+        assert_eq!(ordinary.len(), 2);
+        assert_eq!(ordinary[0].sku, "+ABC");
+        assert_eq!(ordinary[1].sku, "'+ABC");
+
+        // Price parser handles compact currency prefixes, small decimals, and scientific notation.
         assert_eq!(parse_price("Rs499"), Some(499.0));
         assert_eq!(parse_price("Rs. 899"), Some(899.0));
         assert_eq!(parse_price("INR1250.50"), Some(1250.5));
         assert_eq!(parse_price(".50"), Some(0.5));
         assert_eq!(parse_price("499."), Some(499.0));
+        assert_eq!(parse_price("0.0000001"), Some(1e-7));
+        assert_eq!(parse_price("1e-7"), Some(1e-7));
     }
 }

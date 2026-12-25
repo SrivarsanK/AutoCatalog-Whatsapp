@@ -75,6 +75,12 @@ struct QueuedMessage {
     context: DispatchContext,
 }
 
+#[derive(Debug, Default)]
+struct RecoveryFenceState {
+    active_gen: u64,
+    rescan_needed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SingleRowRecoveryOutcome {
     Dispatched,
@@ -194,8 +200,9 @@ pub struct WebhookDispatcher {
     max_delivery_attempts: u32,
     channel_capacity: usize,
     recovery_generation: Arc<AtomicU64>,
-    active_recovery_gen: Arc<AtomicU64>,
-    recovery_rescan_needed: Arc<AtomicBool>,
+    /// Single synchronized state for the active recovery fence generation and deferred-webhook
+    /// rescan flag so live deferral and recovery fence closure are mutually exclusive.
+    recovery_fence: Arc<StdMutex<RecoveryFenceState>>,
     recovery_cancel_notify: Arc<Notify>,
     startup_recovery_error: Arc<AtomicBool>,
     startup_replay_done: Arc<Notify>,
@@ -237,8 +244,7 @@ impl WebhookDispatcher {
             max_delivery_attempts: DEFAULT_MAX_DELIVERY_ATTEMPTS,
             channel_capacity,
             recovery_generation: Arc::new(AtomicU64::new(0)),
-            active_recovery_gen: Arc::new(AtomicU64::new(0)),
-            recovery_rescan_needed: Arc::new(AtomicBool::new(false)),
+            recovery_fence: Arc::new(StdMutex::new(RecoveryFenceState::default())),
             recovery_cancel_notify: Arc::new(Notify::new()),
             startup_recovery_error: Arc::new(AtomicBool::new(false)),
             startup_replay_done: Arc::new(Notify::new()),
@@ -264,7 +270,11 @@ impl WebhookDispatcher {
 
     /// True while background chunked startup/runtime inbox recovery is actively loading pre-existing rows.
     pub fn is_startup_replaying(&self) -> bool {
-        self.active_recovery_gen.load(Ordering::SeqCst) != 0
+        self.recovery_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_gen
+            != 0
     }
 
     fn is_recovery_superseded(&self, expected_gen: Option<u64>) -> bool {
@@ -439,20 +449,13 @@ impl WebhookDispatcher {
             .await;
 
         if matches!(enqueue_result, Ok(true)) {
-            if self.is_startup_replaying() {
-                // Recovery fence rose while SQLite commit was running: leave this newer row
-                // durably pending in SQLite and flag recovery to rescan before opening intake
-                // so per-sender FIFO order is strictly preserved.
-                self.recovery_rescan_needed.store(true, Ordering::SeqCst);
-            } else {
-                self.dispatch_with_context(
-                    durable_id,
-                    owner_phone_id,
-                    sender.clone(),
-                    canonical_text,
-                    DispatchContext::Live,
-                );
-            }
+            self.dispatch_with_context(
+                durable_id,
+                owner_phone_id,
+                sender.clone(),
+                canonical_text,
+                DispatchContext::Live,
+            );
         }
 
         drop(intake_guard);
@@ -487,12 +490,19 @@ impl WebhookDispatcher {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Final fence check under `sender_queues` lock for live intake: if a recovery fence just
-        // rose before dispatch acquired `sender_queues`, defer to recovery rescan so live traffic
-        // cannot overtake pre-existing pending rows.
-        if item.context == DispatchContext::Live && self.is_startup_replaying() {
-            self.recovery_rescan_needed.store(true, Ordering::SeqCst);
-            return;
+        // Synchronized fence handoff under `sender_queues` -> `recovery_fence` leaf lock:
+        // if a recovery fence is currently active, atomically request a rescan and skip live
+        // dispatch (guaranteed to be seen by recovery before fence closure); if the fence has
+        // already closed, proceed straight to live dispatch so no committed row is ever orphaned.
+        if item.context == DispatchContext::Live {
+            let mut fence = self
+                .recovery_fence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if fence.active_gen != 0 {
+                fence.rescan_needed = true;
+                return;
+            }
         }
 
         // If an earlier completion write or delivery failure halted this (owner, sender), keep
@@ -1399,12 +1409,7 @@ impl WebhookDispatcher {
             .resume_pending_chunked(phone_id, false, Some(recovery_gen))
             .await;
         if res.is_ok() {
-            if self
-                .active_recovery_gen
-                .compare_exchange(recovery_gen, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                self.startup_recovery_error.store(false, Ordering::SeqCst);
+            if !self.is_recovery_superseded(Some(recovery_gen)) {
                 self.startup_replay_done.notify_waiters();
             }
         } else if self.recovery_generation.load(Ordering::SeqCst) == recovery_gen {
@@ -1430,17 +1435,30 @@ impl WebhookDispatcher {
     pub fn raise_recovery_fence(&self) -> u64 {
         let recovery_gen = self.recovery_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.startup_recovery_error.store(false, Ordering::SeqCst);
-        self.active_recovery_gen
-            .store(recovery_gen, Ordering::SeqCst);
+        {
+            let mut fence = self
+                .recovery_fence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fence.active_gen = recovery_gen;
+            fence.rescan_needed = false;
+        }
         self.recovery_cancel_notify.notify_waiters();
         recovery_gen
     }
 
-    /// Cancel any active recovery task (e.g. when pausing live mode or activating a new owner
-    /// with 0 pending rows) so a stale background task cannot dispatch rows or mutate fence state.
+    /// Cancel any active recovery task (e.g. when pausing live mode) so a stale background task
+    /// cannot dispatch rows or mutate fence state.
     pub fn cancel_active_recovery(&self) {
         self.recovery_generation.fetch_add(1, Ordering::SeqCst);
-        self.active_recovery_gen.store(0, Ordering::SeqCst);
+        {
+            let mut fence = self
+                .recovery_fence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fence.active_gen = 0;
+            fence.rescan_needed = false;
+        }
         self.startup_recovery_error.store(false, Ordering::SeqCst);
         self.recovery_cancel_notify.notify_waiters();
         self.startup_replay_done.notify_waiters();
@@ -1469,21 +1487,9 @@ impl WebhookDispatcher {
                 Ok(_) if dispatcher.is_recovery_superseded(Some(recovery_gen)) => {
                     // Superseded by a newer mode/owner transition: never touch the newer fence!
                 }
-                Ok(_) if !*dispatcher.shutdown_tx.borrow() => {
-                    if dispatcher
-                        .active_recovery_gen
-                        .compare_exchange(recovery_gen, 0, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        dispatcher
-                            .startup_recovery_error
-                            .store(false, Ordering::SeqCst);
-                        dispatcher.startup_replay_done.notify_waiters();
-                    }
-                }
                 Ok(_) => {
-                    // Shutdown cancelled recovery: keep active_recovery_gen fenced so no late live
-                    // intake can overtake rows left durably pending for the next restart.
+                    // Fence was already atomically closed inside `resume_pending_chunked` (unless
+                    // shutdown kept it raised fail-closed); wake any waiters cleanly.
                     dispatcher.startup_replay_done.notify_waiters();
                 }
                 Err(err) => {
@@ -1534,8 +1540,6 @@ impl WebhookDispatcher {
         let mut deferred_by_sender: HashMap<String, VecDeque<String>> = HashMap::new();
 
         'rescan: loop {
-            self.recovery_rescan_needed.store(false, Ordering::SeqCst);
-
             loop {
                 if *shutdown_rx.borrow() || self.is_recovery_superseded(expected_gen) {
                     return Ok(total_resumed);
@@ -1706,9 +1710,29 @@ impl WebhookDispatcher {
                 }
             }
 
-            // If an in-flight webhook committed a new row just as this fence rose, rescan from
-            // `after_rowid` before releasing the intake fence so that row runs in FIFO order.
-            if self.recovery_rescan_needed.load(Ordering::SeqCst) {
+            // Atomically check `rescan_needed` and close `active_gen` under the single
+            // `recovery_fence` mutex so a live webhook deferring right before fence closure
+            // ALWAYS forces another rescan, and a webhook arriving right after fence closure
+            // ALWAYS dispatches live immediately.
+            let should_rescan = {
+                let mut fence = self
+                    .recovery_fence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.is_recovery_superseded(expected_gen) || *shutdown_rx.borrow() {
+                    false
+                } else if fence.rescan_needed {
+                    fence.rescan_needed = false;
+                    true
+                } else {
+                    if expected_gen.is_none_or(|g| fence.active_gen == g) {
+                        fence.active_gen = 0;
+                        self.startup_recovery_error.store(false, Ordering::SeqCst);
+                    }
+                    false
+                }
+            };
+            if should_rescan {
                 continue 'rescan;
             }
             break 'rescan;
