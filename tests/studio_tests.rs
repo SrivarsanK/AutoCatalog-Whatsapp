@@ -2838,6 +2838,191 @@ async fn test_send_aborts_before_post_when_credentials_rotate_during_verificatio
     let test_resp2 = test_task2.await.expect("join test-send 2");
     assert_eq!(test_resp2.status(), StatusCode::OK);
     assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+    // Verify-only test where credentials rotate mid-GET MUST NOT record stale last_test_status
+    // onto the new credentials and must return 409 Conflict with credentials_changed=true!
+    let app_req3 = app.clone();
+    let test_task3 = tokio::spawn(async move {
+        app_req3
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/whatsapp/test-send")
+                    .header("x-admin-token", "test-send-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "verify_only": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    verify_entered.notified().await;
+    let rotate_resp3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings/whatsapp")
+                .header("x-admin-token", "test-send-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "wa_token": "test-wa-token-v3" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotate_resp3.status(), StatusCode::OK);
+    verify_release.notify_one();
+    let test_resp3 = test_task3.await.expect("join verify-only");
+    assert_eq!(test_resp3.status(), StatusCode::CONFLICT);
+    let report3 = body_json(test_resp3).await;
+    assert_eq!(report3["credentials_changed"], true);
+
+    // Status of newly selected credentials must NOT contain the superseded verify-only summary.
+    let status_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/whatsapp/status")
+                .header("x-admin-token", "test-send-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status_json = body_json(status_after).await;
+    assert!(
+        !status_json["last_test_status"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Shop Old"),
+        "superseded verify-only test must not overwrite new credentials' last_test_status"
+    );
+}
+
+#[tokio::test]
+async fn saving_ai_key_without_enabled_flag_stays_disabled_across_restart() {
+    use autocatalog_whatsapp::settings::{AiSettingsPatch, RuntimeSettings};
+    use autocatalog_whatsapp::storage::StateStore;
+    use autocatalog_whatsapp::whatsapp::TransportKind;
+
+    let tmp = tempfile::NamedTempFile::new().expect("temp db");
+    let db_path = tmp.path().to_string_lossy().to_string();
+    let cfg = config_with(&[("SIMULATOR_ONLY", "true"), ("DB_PATH", &db_path)]);
+    let storage = StateStore::open(&db_path).expect("open sqlite");
+
+    let settings1 =
+        RuntimeSettings::load(&cfg, &storage, TransportKind::DryRun).expect("load initial");
+    assert!(!settings1.ai_snapshot().enabled);
+
+    // Save only an api_key (omitting `enabled`): must remain disabled now AND after reload!
+    let view = settings1
+        .update_ai(
+            &storage,
+            AiSettingsPatch {
+                api_key: Some("test-gemini-key".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update_ai");
+    assert!(!view.enabled);
+    assert!(!view.active);
+
+    let settings2 =
+        RuntimeSettings::load(&cfg, &storage, TransportKind::DryRun).expect("reload sqlite");
+    assert!(
+        !settings2.ai_snapshot().enabled,
+        "restarting after saving api_key without enabled flag must not flip AI to enabled"
+    );
+    assert!(!settings2.ai_snapshot().is_active());
+}
+
+#[tokio::test]
+async fn stale_native_catalog_id_rejected_and_rebuilt_before_delivery() {
+    use autocatalog_whatsapp::settings::{RuntimeSettings, WhatsAppSettingsPatch};
+    use autocatalog_whatsapp::storage::StateStore;
+    use autocatalog_whatsapp::whatsapp::{
+        DynamicWhatsAppTransport, OutboundReply, TransportError, TransportKind, WhatsAppTransport,
+    };
+
+    let sent_payloads = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let sp = Arc::clone(&sent_payloads);
+    let meta_mock = Router::new().route(
+        "/v22.0/{phone_id}/messages",
+        post(move |axum::Json(payload): axum::Json<Value>| {
+            let sp = Arc::clone(&sp);
+            async move {
+                sp.lock().await.push(payload);
+                (
+                    StatusCode::OK,
+                    JsonResponse(json!({ "messages": [{ "id": "wamid.cat.ok" }] })),
+                )
+            }
+        }),
+    );
+    let meta_base = spawn_mock_server(meta_mock).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "false"),
+        ("DB_PATH", ":memory:"),
+        ("ALLOW_INSECURE_META_API_BASE", "true"),
+        ("META_API_BASE", &meta_base),
+        ("PHONE_ID", "100555"),
+        ("WA_TOKEN", "test-wa-token"),
+        ("APP_SECRET", "test-app-secret"),
+        ("VERIFY_TOKEN", "test-verify-token"),
+        ("CATALOG_ID", "cat_old_111"),
+    ]);
+    let storage = StateStore::open(":memory:").expect("sqlite");
+    let settings = Arc::new(
+        RuntimeSettings::load(&cfg, &storage, TransportKind::MetaCloud).expect("settings"),
+    );
+    let client = autocatalog_whatsapp::build_http_client().expect("http");
+    let transport = DynamicWhatsAppTransport::new(client, &meta_base, Arc::clone(&settings));
+
+    // Switch catalog_id to a new catalog before sending a reply built for cat_old_111.
+    settings
+        .update_whatsapp(
+            &storage,
+            WhatsAppSettingsPatch {
+                catalog_id: Some("cat_new_222".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("switch catalog_id");
+
+    let stale_reply = OutboundReply::SingleProduct {
+        to: "919876543210".to_owned(),
+        catalog_id: "cat_old_111".to_owned(),
+        sku: "SKU-101".to_owned(),
+        body_text: "Details".to_owned(),
+    };
+    let err = transport.send_for_owner("100555", &stale_reply).await;
+    assert!(
+        matches!(err, Err(TransportError::CatalogChanged)),
+        "stale native catalog_id must be rejected with CatalogChanged, got: {err:?}"
+    );
+    assert!(sent_payloads.lock().await.is_empty());
+
+    // Rebuilt reply targeting cat_new_222 succeeds cleanly.
+    let fresh_reply = OutboundReply::SingleProduct {
+        to: "919876543210".to_owned(),
+        catalog_id: "cat_new_222".to_owned(),
+        sku: "SKU-101".to_owned(),
+        body_text: "Details".to_owned(),
+    };
+    transport
+        .send_for_owner("100555", &fresh_reply)
+        .await
+        .expect("fresh catalog_id send ok");
+    assert_eq!(sent_payloads.lock().await.len(), 1);
+    assert_eq!(
+        sent_payloads.lock().await[0]["interactive"]["action"]["catalog_id"],
+        "cat_new_222"
+    );
 }
 
 #[derive(Clone)]

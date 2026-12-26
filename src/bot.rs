@@ -6,7 +6,7 @@ use crate::i18n::Lang;
 use crate::rate_limit::KeyedLimiter;
 use crate::settings::RuntimeSettings;
 use crate::storage::StateStore;
-use crate::whatsapp::{AdminNotifier, OutboundReply, ReplyMode, WhatsAppTransport};
+use crate::whatsapp::{AdminNotifier, OutboundReply, ReplyMode, TransportError, WhatsAppTransport};
 
 const MAX_QUERY_CHARS: usize = 100;
 const MAX_META_IMAGE_CAPTION_CHARS: usize = 1024;
@@ -201,7 +201,9 @@ impl BotEngine {
         allow_ai: bool,
         external_ai_quota: Option<(&KeyedLimiter, &str)>,
     ) -> BotOutcome {
-        let reply_mode = mode_override.unwrap_or_else(|| self.default_reply_mode());
+        let reply_mode = mode_override
+            .clone()
+            .unwrap_or_else(|| self.default_reply_mode());
 
         // Short-circuit stale prior-owner or paused live work before touching SQLite, catalog,
         // AI quota, or admin alerts so the pending row stays cleanly untouched for its owner.
@@ -431,26 +433,28 @@ impl BotEngine {
                     {
                         Ok(grounded) => {
                             if !grounded.products.is_empty() {
-                                let reply = build_ai_grounded_reply(
-                                    sender,
-                                    &grounded.intro_message,
-                                    &grounded.products,
-                                    lang,
-                                    &reply_mode,
-                                );
-                                let (error, disposition) = self
-                                    .send_or_fallback(
+                                let (effective_mode, error, disposition) = self
+                                    .send_catalog_bound_or_fallback(
                                         owner_phone_id,
                                         sender,
                                         lang,
-                                        &reply,
+                                        mode_override.as_ref(),
+                                        |mode| {
+                                            build_ai_grounded_reply(
+                                                sender,
+                                                &grounded.intro_message,
+                                                &grounded.products,
+                                                lang,
+                                                mode,
+                                            )
+                                        },
                                         transport,
                                         context,
                                     )
                                     .await;
                                 return BotOutcome {
                                     language: lang,
-                                    reply_mode,
+                                    reply_mode: effective_mode,
                                     rate_limited: false,
                                     matched_count: grounded.products.len(),
                                     catalog_count,
@@ -518,14 +522,21 @@ impl BotEngine {
         let results = search_products(&products, &normalized);
         let matched_count = results.len();
 
-        let reply = build_catalog_reply(sender, &normalized, &results, lang, &reply_mode);
-        let (error, disposition) = self
-            .send_or_fallback(owner_phone_id, sender, lang, &reply, transport, context)
+        let (effective_mode, error, disposition) = self
+            .send_catalog_bound_or_fallback(
+                owner_phone_id,
+                sender,
+                lang,
+                mode_override.as_ref(),
+                |mode| build_catalog_reply(sender, &normalized, &results, lang, mode),
+                transport,
+                context,
+            )
             .await;
 
         BotOutcome {
             language: lang,
-            reply_mode,
+            reply_mode: effective_mode,
             rate_limited: false,
             matched_count,
             catalog_count,
@@ -534,6 +545,58 @@ impl BotEngine {
             ai_used: false,
             ai_model: None,
             ai_fallback_reason,
+        }
+    }
+
+    /// Build a product reply using the freshest `ReplyMode` (including current `catalog_id`),
+    /// and if `DynamicWhatsAppTransport` reports `TransportError::CatalogChanged` because a
+    /// merchant replaced or cleared `catalog_id` mid-flight, rebuild ONCE against the current
+    /// `ReplyMode` before sending so a stale Meta Commerce catalog ID is never transmitted.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_catalog_bound_or_fallback<F>(
+        &self,
+        owner_phone_id: Option<&str>,
+        sender: &str,
+        lang: Lang,
+        mode_override: Option<&ReplyMode>,
+        build_reply: F,
+        transport: &dyn WhatsAppTransport,
+        context: DispatchContext,
+    ) -> (ReplyMode, Option<String>, DeliveryDisposition)
+    where
+        F: Fn(&ReplyMode) -> OutboundReply,
+    {
+        let mut active_mode = mode_override
+            .cloned()
+            .unwrap_or_else(|| self.default_reply_mode());
+        let reply = build_reply(&active_mode);
+        let first_res = match owner_phone_id {
+            Some(pid) => transport.send_for_owner(pid, &reply).await,
+            None => transport.send(&reply).await,
+        };
+        match first_res {
+            Ok(()) => (active_mode, None, DeliveryDisposition::Delivered),
+            Err(TransportError::CatalogChanged) if mode_override.is_none() => {
+                active_mode = self.default_reply_mode();
+                let rebuilt = build_reply(&active_mode);
+                let (err, disp) = self
+                    .send_or_fallback(owner_phone_id, sender, lang, &rebuilt, transport, context)
+                    .await;
+                (active_mode, err, disp)
+            }
+            Err(primary_err) => {
+                let (err, disp) = self
+                    .handle_primary_send_error(
+                        owner_phone_id,
+                        sender,
+                        lang,
+                        primary_err,
+                        transport,
+                        context,
+                    )
+                    .await;
+                (active_mode, err, disp)
+            }
         }
     }
 
@@ -566,35 +629,56 @@ impl BotEngine {
             None => transport.send(reply).await,
         };
         if let Err(primary_err) = send_res {
-            if primary_err.is_deferred_ownership() {
-                return (
-                    Some(primary_err.to_string()),
-                    DeliveryDisposition::DeferredForOwner,
-                );
-            }
-            let primary_retryable = primary_err.is_retryable();
-            let msg = primary_err.to_string();
-            tracing::error!(error = %msg, "Failed to send WhatsApp reply");
-            self.notify_admin_if_live(owner_phone_id, context, "HandlerError", &msg, transport)
+            return self
+                .handle_primary_send_error(
+                    owner_phone_id,
+                    sender,
+                    lang,
+                    primary_err,
+                    transport,
+                    context,
+                )
                 .await;
-            let fallback_disp = self
-                .send_localized_error(owner_phone_id, sender, lang, transport)
-                .await;
-            let disposition = match fallback_disp {
-                DeliveryDisposition::Delivered => DeliveryDisposition::Delivered,
-                DeliveryDisposition::DeferredForOwner => DeliveryDisposition::DeferredForOwner,
-                DeliveryDisposition::RetryableFailure => DeliveryDisposition::RetryableFailure,
-                DeliveryDisposition::PermanentFailure => {
-                    if primary_retryable {
-                        DeliveryDisposition::RetryableFailure
-                    } else {
-                        DeliveryDisposition::PermanentFailure
-                    }
-                }
-            };
-            return (Some(msg), disposition);
         }
         (None, DeliveryDisposition::Delivered)
+    }
+
+    async fn handle_primary_send_error(
+        &self,
+        owner_phone_id: Option<&str>,
+        sender: &str,
+        lang: Lang,
+        primary_err: TransportError,
+        transport: &dyn WhatsAppTransport,
+        context: DispatchContext,
+    ) -> (Option<String>, DeliveryDisposition) {
+        if primary_err.is_deferred_ownership() {
+            return (
+                Some(primary_err.to_string()),
+                DeliveryDisposition::DeferredForOwner,
+            );
+        }
+        let primary_retryable = primary_err.is_retryable();
+        let msg = primary_err.to_string();
+        tracing::error!(error = %msg, "Failed to send WhatsApp reply");
+        self.notify_admin_if_live(owner_phone_id, context, "HandlerError", &msg, transport)
+            .await;
+        let fallback_disp = self
+            .send_localized_error(owner_phone_id, sender, lang, transport)
+            .await;
+        let disposition = match fallback_disp {
+            DeliveryDisposition::Delivered => DeliveryDisposition::Delivered,
+            DeliveryDisposition::DeferredForOwner => DeliveryDisposition::DeferredForOwner,
+            DeliveryDisposition::RetryableFailure => DeliveryDisposition::RetryableFailure,
+            DeliveryDisposition::PermanentFailure => {
+                if primary_retryable {
+                    DeliveryDisposition::RetryableFailure
+                } else {
+                    DeliveryDisposition::PermanentFailure
+                }
+            }
+        };
+        (Some(msg), disposition)
     }
 
     async fn send_localized_error(

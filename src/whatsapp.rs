@@ -86,6 +86,16 @@ impl OutboundReply {
         }
     }
 
+    /// Return the Meta Commerce `catalog_id` embedded in native interactive product replies.
+    pub fn native_catalog_id(&self) -> Option<&str> {
+        match self {
+            Self::SingleProduct { catalog_id, .. } | Self::ProductList { catalog_id, .. } => {
+                Some(catalog_id.as_str())
+            }
+            Self::Text { .. } | Self::ImageCard { .. } => None,
+        }
+    }
+
     /// Convert into the exact Meta WhatsApp Cloud API `/messages` JSON wire format.
     pub fn to_meta_json(&self) -> Value {
         match self {
@@ -180,6 +190,8 @@ pub enum TransportError {
         "active WhatsApp phone_id `{active}` does not match accepted message owner `{expected}`"
     )]
     OwnerMismatch { expected: String, active: String },
+    #[error("active Meta Commerce catalog_id changed after reply was built")]
+    CatalogChanged,
     #[error("WhatsApp HTTP request failed: {0}")]
     Network(String),
     #[error("Meta Graph API returned HTTP {status}: {body}")]
@@ -193,14 +205,20 @@ impl TransportError {
         match self {
             Self::Network(_) => true,
             Self::ApiStatus { status, .. } => *status == 429 || (500..=599).contains(status),
-            Self::NotConfigured | Self::LiveDeliveryPaused | Self::OwnerMismatch { .. } => false,
+            Self::NotConfigured
+            | Self::LiveDeliveryPaused
+            | Self::OwnerMismatch { .. }
+            | Self::CatalogChanged => false,
         }
     }
 
-    /// True when live delivery was paused or the active business phone_id changed while a
-    /// previously accepted message was queued, so the row must stay durably pending untouched.
+    /// True when live delivery was paused, the active business phone_id changed, or the Meta
+    /// catalog selection changed concurrently while queued, so the row stays pending untouched.
     pub fn is_deferred_ownership(&self) -> bool {
-        matches!(self, Self::LiveDeliveryPaused | Self::OwnerMismatch { .. })
+        matches!(
+            self,
+            Self::LiveDeliveryPaused | Self::OwnerMismatch { .. } | Self::CatalogChanged
+        )
     }
 }
 
@@ -411,6 +429,7 @@ impl DynamicWhatsAppTransport {
         &self,
         expected_owner_phone_id: Option<&str>,
         expected_generation: Option<u64>,
+        expected_catalog_id: Option<&str>,
         resolved_phone_id: &str,
         resolved_api_version: &str,
         resolved_token_fp: &str,
@@ -446,6 +465,11 @@ impl DynamicWhatsAppTransport {
             || token_fingerprint(&wa_token) != resolved_token_fp
         {
             return Err(TransportError::LiveDeliveryPaused);
+        }
+        if let Some(reply_cat_id) = expected_catalog_id
+            && snap.catalog_id.as_deref() != Some(reply_cat_id)
+        {
+            return Err(TransportError::CatalogChanged);
         }
         Ok(())
     }
@@ -523,6 +547,7 @@ impl DynamicWhatsAppTransport {
         expected_generation: Option<u64>,
         reply: &OutboundReply,
     ) -> Result<(), TransportError> {
+        let expected_catalog_id = reply.native_catalog_id();
         let resolved = self.resolve_live_transport(expected_owner_phone_id, expected_generation)?;
         resolved
             .transport
@@ -530,6 +555,7 @@ impl DynamicWhatsAppTransport {
                 self.verify_live_authority(
                     expected_owner_phone_id,
                     expected_generation,
+                    expected_catalog_id,
                     &resolved.phone_id,
                     &resolved.api_version,
                     &resolved.token_fingerprint,

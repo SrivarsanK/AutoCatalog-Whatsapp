@@ -739,12 +739,34 @@ impl RuntimeSettings {
         Ok(view)
     }
 
-    pub async fn record_whatsapp_test(
+    /// Persist `last_test_status` and `last_test_at` ONLY if the tested credential selection
+    /// (`phone_id`, `meta_api_version`, `wa_token`) still matches under `mutation_lock`
+    /// (deliberately independent of `live_mode` so deliberate tests while automation is paused
+    /// still record). Returns `Ok(true)` when persisted and `Ok(false)` when superseded.
+    pub async fn record_whatsapp_test_if_matching(
         &self,
         storage: &StateStore,
+        expected_phone_id: &str,
+        expected_api_version: &str,
+        expected_wa_token: &SecretString,
         status_summary: String,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let _mutation_guard = self.mutation_lock.lock().await;
+        {
+            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            let still_matches = guard.run_mode != RunMode::SimulatorOnly
+                && guard.whatsapp.phone_id.as_deref() == Some(expected_phone_id)
+                && guard.whatsapp.meta_api_version == expected_api_version
+                && guard.whatsapp.wa_token.as_ref().is_some_and(|tok| {
+                    crate::http::verify_token_constant_time(
+                        tok.expose(),
+                        expected_wa_token.expose(),
+                    )
+                });
+            if !still_matches {
+                return Ok(false);
+            }
+        }
         let now = unix_now_secs();
         let bounded: String = status_summary.chars().take(240).collect();
         storage
@@ -756,7 +778,7 @@ impl RuntimeSettings {
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
         guard.whatsapp.last_test_status = Some(bounded);
         guard.whatsapp.last_test_at = Some(now);
-        Ok(())
+        Ok(true)
     }
 
     /// Validate, persist to SQLite, and hot-apply Gemini AI settings without restart.
@@ -784,7 +806,7 @@ impl RuntimeSettings {
                     next.api_key_source = ApiKeySource::None;
                 }
             }
-        } else if let Some(raw_key) = patch.api_key {
+        } else if let Some(ref raw_key) = patch.api_key {
             let trimmed = raw_key.trim();
             if !trimmed.is_empty() {
                 if trimmed.len() > 256 {
@@ -832,6 +854,13 @@ impl RuntimeSettings {
             db_updates.push((
                 KEY_AI_ENABLED.to_owned(),
                 Some(if enabled { "true" } else { "false" }.to_owned()),
+            ));
+        } else if patch.clear_api_key || patch.api_key.is_some() {
+            // Persist the effective running `enabled` choice alongside key updates so restarting
+            // never flips an explicitly disabled or newly keyed disabled instance to enabled.
+            db_updates.push((
+                KEY_AI_ENABLED.to_owned(),
+                Some(if next.enabled { "true" } else { "false" }.to_owned()),
             ));
         }
 
