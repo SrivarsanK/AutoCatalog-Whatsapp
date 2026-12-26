@@ -31,6 +31,10 @@ pub enum DeliveryDisposition {
     Delivered,
     /// Both reply and fallback failed due to a transient error eligible for bounded durable retry.
     RetryableFailure,
+    /// Pre-send configuration conflict (e.g., repeated concurrent Meta `catalog_id` change before
+    /// any Meta delivery was attempted): halt `(owner, sender)` for ordered FIFO replay without
+    /// consuming the attempted-delivery retry budget or erasing the message payload.
+    ConfigRetry,
     /// Permanent transport error (e.g. Meta 4xx) that should not be retried indefinitely.
     PermanentFailure,
     /// Live mode was paused or the active business `phone_id` changed while this accepted message
@@ -591,7 +595,7 @@ impl BotEngine {
                     Err(err @ TransportError::CatalogChanged) => (
                         active_mode,
                         Some(err.to_string()),
-                        DeliveryDisposition::RetryableFailure,
+                        DeliveryDisposition::ConfigRetry,
                     ),
                     Err(second_err) => {
                         let (err, disp) = self
@@ -611,7 +615,7 @@ impl BotEngine {
             Err(err @ TransportError::CatalogChanged) => (
                 active_mode,
                 Some(err.to_string()),
-                DeliveryDisposition::RetryableFailure,
+                DeliveryDisposition::ConfigRetry,
             ),
             Err(primary_err) => {
                 let (err, disp) = self
@@ -690,7 +694,7 @@ impl BotEngine {
         if matches!(primary_err, TransportError::CatalogChanged) {
             return (
                 Some(primary_err.to_string()),
-                DeliveryDisposition::RetryableFailure,
+                DeliveryDisposition::ConfigRetry,
             );
         }
         let primary_retryable = primary_err.is_retryable();
@@ -704,6 +708,7 @@ impl BotEngine {
         let disposition = match fallback_disp {
             DeliveryDisposition::Delivered => DeliveryDisposition::Delivered,
             DeliveryDisposition::DeferredForOwner => DeliveryDisposition::DeferredForOwner,
+            DeliveryDisposition::ConfigRetry => DeliveryDisposition::ConfigRetry,
             DeliveryDisposition::RetryableFailure => DeliveryDisposition::RetryableFailure,
             DeliveryDisposition::PermanentFailure => {
                 if primary_retryable {

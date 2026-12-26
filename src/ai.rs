@@ -73,6 +73,8 @@ pub struct VerifiedProductSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct AiTestOutcome {
     pub ok: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
     pub model: String,
     pub latency_ms: u64,
     pub reply_preview: Option<String>,

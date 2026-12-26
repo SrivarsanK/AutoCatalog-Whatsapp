@@ -1699,11 +1699,27 @@ async fn test_ai_handler(
                 grounded.latency_ms,
                 grounded.products.len()
             );
-            let _ = state
+            let mut superseded = false;
+            let mut save_note: Option<String> = None;
+            match state
                 .studio
                 .settings
-                .record_ai_status(&state.storage, status_note)
-                .await;
+                .record_ai_status_if_matching(&state.storage, &api_key, &ai_cfg.model, status_note)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    superseded = true;
+                    save_note = Some(
+                        "Superseded: Gemini API key or model changed before test completed; status not saved to new selection."
+                            .to_owned(),
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "Failed to persist Gemini AI test status");
+                    save_note = Some("Test status was not saved: storage write failed.".to_owned());
+                }
+            }
 
             let verified_products: Vec<VerifiedProductSummary> = grounded
                 .products
@@ -1716,33 +1732,67 @@ async fn test_ai_handler(
                 })
                 .collect();
 
-            Json(AiTestOutcome {
-                ok: true,
-                model: grounded.model,
-                latency_ms: grounded.latency_ms,
-                reply_preview: Some(grounded.intro_message),
-                recommended_skus: grounded.products.into_iter().map(|p| p.sku).collect(),
-                verified_products,
-                dropped_ungrounded_skus: grounded.dropped_ungrounded_skus,
-                skus_verified: true,
-                prose_guard_rewritten: grounded.price_check_rewritten,
-                detected_language: grounded.detected_language,
-                error: None,
-            })
-            .into_response()
+            let status = if superseded {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(AiTestOutcome {
+                    ok: !superseded,
+                    superseded,
+                    model: grounded.model,
+                    latency_ms: grounded.latency_ms,
+                    reply_preview: Some(grounded.intro_message),
+                    recommended_skus: grounded.products.into_iter().map(|p| p.sku).collect(),
+                    verified_products,
+                    dropped_ungrounded_skus: grounded.dropped_ungrounded_skus,
+                    skus_verified: true,
+                    prose_guard_rewritten: grounded.price_check_rewritten,
+                    detected_language: grounded.detected_language,
+                    error: save_note,
+                }),
+            )
+                .into_response()
         }
         Err(err) => {
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let msg = err.to_string();
-            let _ = state
+            let mut msg = err.to_string();
+            let mut superseded = false;
+            match state
                 .studio
                 .settings
-                .record_ai_status(&state.storage, format!("Test failed: {msg}"))
-                .await;
+                .record_ai_status_if_matching(
+                    &state.storage,
+                    &api_key,
+                    &ai_cfg.model,
+                    format!("Test failed: {msg}"),
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    superseded = true;
+                    msg = format!(
+                        "{msg} (Superseded: Gemini API key or model changed before test completed; status not saved to new selection.)"
+                    );
+                }
+                Err(save_err) => {
+                    tracing::error!(error = %save_err, "Failed to persist Gemini AI test failure status");
+                    msg = format!("{msg} (Test status was not saved: storage write failed.)");
+                }
+            }
+            let status = if superseded {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
             (
-                StatusCode::BAD_GATEWAY,
+                status,
                 Json(AiTestOutcome {
                     ok: false,
+                    superseded,
                     model: ai_cfg.model,
                     latency_ms: elapsed,
                     reply_preview: None,

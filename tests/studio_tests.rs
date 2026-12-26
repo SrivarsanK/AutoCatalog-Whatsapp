@@ -3081,23 +3081,24 @@ async fn stale_native_catalog_id_rejected_and_rebuilt_before_delivery() {
     }
 
     // Part B: Back-to-back switches invalidating BOTH initial and rebuilt sends MUST return
-    // `DeliveryDisposition::RetryableFailure` (NOT `DeferredForOwner` and NOT sending fallback
-    // text!) so the dispatcher halts `(owner, sender)` for durable ordered FIFO replay!
-    let interceptor_two = CatalogSwitchInterceptor {
-        inner: DynamicWhatsAppTransport::new(client, &meta_base, Arc::clone(&settings)),
+    // `DeliveryDisposition::ConfigRetry` (NOT `DeferredForOwner`, NOT consuming failure budget,
+    // and NOT sending fallback text!), AND through `WebhookDispatcher` MUST keep the row pending
+    // and automatically replay [M1, M2] strictly in FIFO order once the catalog stabilizes!
+    let interceptor_two = Arc::new(CatalogSwitchInterceptor {
+        inner: DynamicWhatsAppTransport::new(client.clone(), &meta_base, Arc::clone(&settings)),
         settings: Arc::clone(&settings),
         storage: storage.clone(),
         next_ids: std::sync::Mutex::new(std::collections::VecDeque::from([
             "cat_v3_333".to_owned(),
             "cat_v4_444".to_owned(),
         ])),
-    };
+    });
     let outcome_two = bot
         .handle_message_for_owner(
             Some("100555"),
             "919876543211",
             "jaipur cotton kurti",
-            &interceptor_two,
+            interceptor_two.as_ref(),
             None,
             None,
             DispatchContext::Live,
@@ -3105,13 +3106,189 @@ async fn stale_native_catalog_id_rejected_and_rebuilt_before_delivery() {
         .await;
     assert_eq!(
         outcome_two.disposition,
-        DeliveryDisposition::RetryableFailure,
-        "rebuilt send invalidated by a second catalog switch must trigger durable FIFO retry"
+        DeliveryDisposition::ConfigRetry,
+        "rebuilt send invalidated by a second catalog switch must trigger ordered ConfigRetry"
     );
     assert_eq!(
         sent_payloads.lock().await.len(),
         1,
         "neither stale native payload nor localized fallback text may be sent on CatalogChanged"
+    );
+
+    // Part C: Dispatcher end-to-end FIFO verification with 2 queued messages [M1, M2] hitting
+    // back-to-back catalog switches (`cat_v4_444` -> `cat_v5_555` -> `cat_v6_666`):
+    // M1 must NOT consume failure attempts or fail permanently, M2 must NOT overtake M1, and
+    // once stabilized on `cat_v6_666`, ordered replay must send M1 (cat_v6_666) then M2 (hindi)!
+    use autocatalog_whatsapp::http::WebhookDispatcher;
+    let disp_interceptor = Arc::new(CatalogSwitchInterceptor {
+        inner: DynamicWhatsAppTransport::new(client, &meta_base, Arc::clone(&settings)),
+        settings: Arc::clone(&settings),
+        storage: storage.clone(),
+        next_ids: std::sync::Mutex::new(std::collections::VecDeque::from([
+            "cat_v5_555".to_owned(),
+            "cat_v6_666".to_owned(),
+        ])),
+    });
+    let dispatcher = WebhookDispatcher::new(Arc::new(bot), storage.clone(), disp_interceptor, 4)
+        .with_recovery_retry_base(Duration::from_millis(20))
+        .with_max_delivery_attempts(1);
+
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.catfifo.1".to_owned()),
+                "100555",
+                "919876543212".to_owned(),
+                "jaipur cotton kurti".to_owned(),
+                86_400,
+            )
+            .await
+            .expect("enqueue m1")
+    );
+    assert!(
+        dispatcher
+            .enqueue_and_dispatch(
+                Some("wamid.catfifo.2".to_owned()),
+                "100555",
+                "919876543212".to_owned(),
+                "hindi".to_owned(),
+                86_400,
+            )
+            .await
+            .expect("enqueue m2")
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if storage.count_pending_messages().await.unwrap() == 0
+            && dispatcher.halted_sender_count() == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(dispatcher.drain(Duration::from_secs(3)).await);
+    assert_eq!(storage.count_pending_messages().await.unwrap(), 0);
+    assert_eq!(
+        storage.count_failed_messages().await.unwrap(),
+        0,
+        "CatalogChanged ConfigRetry must never consume delivery failure budget even with max_attempts=1"
+    );
+
+    let payloads = sent_payloads.lock().await;
+    assert_eq!(payloads.len(), 3);
+    assert_eq!(
+        payloads[1]["interactive"]["action"]["catalog_id"], "cat_v6_666",
+        "replayed M1 must deliver native product card with stabilized cat_v6_666 first"
+    );
+    assert!(
+        payloads[2]["text"]["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("हिंदी"),
+        "M2 must deliver strictly after replayed M1 in FIFO order"
+    );
+    dispatcher.shutdown_recovery();
+}
+
+#[tokio::test]
+async fn ai_test_status_is_bound_to_tested_key_and_model_and_invalidated_on_change() {
+    let gemini_entered = Arc::new(tokio::sync::Notify::new());
+    let gemini_release = Arc::new(tokio::sync::Notify::new());
+    let ge = Arc::clone(&gemini_entered);
+    let gr = Arc::clone(&gemini_release);
+    let gemini_mock = Router::new().route(
+        "/v1beta/models/{model_action}",
+        post(move || {
+            let ge = Arc::clone(&ge);
+            let gr = Arc::clone(&gr);
+            async move {
+                ge.notify_one();
+                gr.notified().await;
+                (
+                    StatusCode::OK,
+                    JsonResponse(json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "text": "{\"intro\":\"Top pick for you!\",\"recommended_skus\":[\"SKU-101\"],\"detected_language\":\"en\"}"
+                                }]
+                            }
+                        }]
+                    })),
+                )
+            }
+        }),
+    );
+    let gemini_base = spawn_mock_server(gemini_mock).await;
+
+    let cfg = config_with(&[
+        ("SIMULATOR_ONLY", "true"),
+        ("DB_PATH", ":memory:"),
+        ("ALLOW_INSECURE_GEMINI_API_BASE", "true"),
+        ("GEMINI_API_BASE", &gemini_base),
+        ("GEMINI_API_KEY", "test-gemini-key-v1"),
+        ("ADMIN_DASHBOARD_TOKEN", "ai-bind-tok"),
+    ]);
+    let app = build_router(build_app_state(cfg).expect("state"));
+
+    // Start AI test with key v1 + gemini-2.5-flash; rotate key while Gemini call is in flight.
+    let app_t = app.clone();
+    let test_task = tokio::spawn(async move {
+        app_t
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/test")
+                    .header("x-admin-token", "ai-bind-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "query": "kurti" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    gemini_entered.notified().await;
+
+    let rotate_ai = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings/ai")
+                .header("x-admin-token", "ai-bind-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "api_key": "test-gemini-key-v2", "enabled": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotate_ai.status(), StatusCode::OK);
+
+    gemini_release.notify_one();
+    let test_resp = test_task.await.expect("join ai test");
+    assert_eq!(test_resp.status(), StatusCode::CONFLICT);
+    let test_json = body_json(test_resp).await;
+    assert_eq!(test_json["superseded"], true);
+
+    // Current AI settings must NOT carry a stale last_status from key v1!
+    let ai_view = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/settings/ai")
+                .header("x-admin-token", "ai-bind-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ai_json = body_json(ai_view).await;
+    assert!(
+        ai_json["last_status"].is_null(),
+        "superseded AI test must not populate last_status on replacement key/model"
     );
 }
 

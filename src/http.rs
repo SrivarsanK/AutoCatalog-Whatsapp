@@ -848,6 +848,15 @@ impl WebhookDispatcher {
                                 });
                             }
                         }
+                        DeliveryDisposition::ConfigRetry => {
+                            tracing::warn!(
+                                message_id = %msg.message_id,
+                                "Pre-send Meta catalog selection changed concurrently; halting sender for ordered FIFO replay without consuming delivery failure budget"
+                            );
+                            halt_reason = Some(HaltedReason::PendingReplay {
+                                initial_delay: dispatcher.recovery_retry_base,
+                            });
+                        }
                         DeliveryDisposition::RetryableFailure => {
                             match dispatcher
                                 .record_retryable_failure_with_retries(

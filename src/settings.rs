@@ -797,10 +797,11 @@ impl RuntimeSettings {
         patch: AiSettingsPatch,
     ) -> Result<AiSettingsView, SettingsError> {
         let _mutation_guard = self.mutation_lock.lock().await;
-        let (mut next, env_gemini_key) = {
+        let (prev, env_gemini_key) = {
             let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
             (guard.ai.clone(), guard.env_gemini_key.clone())
         };
+        let mut next = prev.clone();
         let mut db_updates: Vec<(String, Option<String>)> = Vec::new();
 
         if patch.clear_api_key {
@@ -873,6 +874,13 @@ impl RuntimeSettings {
             ));
         }
 
+        if prev.api_key != next.api_key || prev.model != next.model {
+            next.last_status = None;
+            next.last_tested_at = None;
+            db_updates.push((KEY_AI_LAST_STATUS.to_owned(), None));
+            db_updates.push((KEY_AI_LAST_TESTED_AT.to_owned(), None));
+        }
+
         storage.set_settings_batch(db_updates).await?;
 
         {
@@ -883,24 +891,50 @@ impl RuntimeSettings {
         Ok(self.ai_masked_view())
     }
 
-    pub async fn record_ai_status(
+    /// Persist `ai_last_status` and `ai_last_tested_at` ONLY if the tested Gemini API key and
+    /// model still match under `mutation_lock`. Executes lock + identity check + SQLite commit +
+    /// in-memory publication inside a single cancel-safe spawned task so an HTTP client disconnect
+    /// after SQLite commit never leaves in-memory AI status stale. Returns `Ok(true)` when
+    /// persisted and `Ok(false)` when superseded by an intervening AI key or model change.
+    pub async fn record_ai_status_if_matching(
         &self,
         storage: &StateStore,
+        expected_api_key: &SecretString,
+        expected_model: &str,
         status_summary: String,
-    ) -> Result<(), StorageError> {
-        let _mutation_guard = self.mutation_lock.lock().await;
-        let now = unix_now_secs();
-        let bounded: String = status_summary.chars().take(240).collect();
-        storage
-            .set_settings_batch(vec![
-                (KEY_AI_LAST_STATUS.to_owned(), Some(bounded.clone())),
-                (KEY_AI_LAST_TESTED_AT.to_owned(), Some(now.to_string())),
-            ])
-            .await?;
-        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        guard.ai.last_status = Some(bounded);
-        guard.ai.last_tested_at = Some(now);
-        Ok(())
+    ) -> Result<bool, StorageError> {
+        let settings = self.clone();
+        let storage_owned = storage.clone();
+        let api_key = expected_api_key.clone();
+        let model = expected_model.to_owned();
+
+        tokio::spawn(async move {
+            let _mutation_guard = settings.mutation_lock.lock().await;
+            {
+                let guard = settings.inner.read().unwrap_or_else(|p| p.into_inner());
+                let still_matches = guard.ai.model == model
+                    && guard.ai.api_key.as_ref().is_some_and(|k| {
+                        crate::http::verify_token_constant_time(k.expose(), api_key.expose())
+                    });
+                if !still_matches {
+                    return Ok(false);
+                }
+            }
+            let now = unix_now_secs();
+            let bounded: String = status_summary.chars().take(240).collect();
+            storage_owned
+                .set_settings_batch(vec![
+                    (KEY_AI_LAST_STATUS.to_owned(), Some(bounded.clone())),
+                    (KEY_AI_LAST_TESTED_AT.to_owned(), Some(now.to_string())),
+                ])
+                .await?;
+            let mut guard = settings.inner.write().unwrap_or_else(|p| p.into_inner());
+            guard.ai.last_status = Some(bounded);
+            guard.ai.last_tested_at = Some(now);
+            Ok(true)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
     /// Update in-memory catalog sync metadata after SQLite has atomically committed both
