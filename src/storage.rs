@@ -135,6 +135,7 @@ impl StateStore {
                  body TEXT NOT NULL DEFAULT '',
                  status TEXT NOT NULL DEFAULT 'completed',
                  attempts INTEGER NOT NULL DEFAULT 0,
+                 config_attempts INTEGER NOT NULL DEFAULT 0,
                  received_at INTEGER NOT NULL,
                  completed_at INTEGER
              );
@@ -305,8 +306,8 @@ impl StateStore {
             }
 
             let inserted = guard.execute(
-                "INSERT OR IGNORE INTO processed_messages (message_id, phone_id, sender, body, status, attempts, received_at)
-                 VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5)",
+                "INSERT OR IGNORE INTO processed_messages (message_id, phone_id, sender, body, status, attempts, config_attempts, received_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', 0, 0, ?5)",
                 params![msg_id, phone_id_owned, sender_owned, body_owned, now],
             )?;
             Ok(inserted == 1)
@@ -324,27 +325,56 @@ impl StateStore {
         message_id: &str,
         max_attempts: u32,
     ) -> Result<Option<u32>, StorageError> {
+        self.record_bounded_attempt(message_id, AttemptColumn::Delivery, max_attempts)
+            .await
+    }
+
+    /// Record a pre-send configuration replay (`config_attempts`) separately from attempted
+    /// delivery failures (`attempts`) so repeated concurrent catalog switches stay strictly
+    /// bounded across recovery without consuming the attempted-delivery budget. Returns
+    /// `Ok(Some(config_attempts))` while retryable, or `Ok(None)` once exhausted and finalized
+    /// as `failed` (with payload fields wiped).
+    pub async fn record_config_retry(
+        &self,
+        message_id: &str,
+        max_config_attempts: u32,
+    ) -> Result<Option<u32>, StorageError> {
+        self.record_bounded_attempt(message_id, AttemptColumn::Config, max_config_attempts)
+            .await
+    }
+
+    async fn record_bounded_attempt(
+        &self,
+        message_id: &str,
+        column: AttemptColumn,
+        max_attempts: u32,
+    ) -> Result<Option<u32>, StorageError> {
         let conn = Arc::clone(&self.conn);
         let msg_id = message_id.to_owned();
         let cap = max_attempts.max(1);
         let now = unix_now_secs();
+        let (update_sql, select_sql) = match column {
+            AttemptColumn::Delivery => (
+                "UPDATE processed_messages
+                 SET attempts = attempts + 1
+                 WHERE message_id = ?1 AND status = 'pending'",
+                "SELECT attempts FROM processed_messages WHERE message_id = ?1 AND status = 'pending'",
+            ),
+            AttemptColumn::Config => (
+                "UPDATE processed_messages
+                 SET config_attempts = config_attempts + 1
+                 WHERE message_id = ?1 AND status = 'pending'",
+                "SELECT config_attempts FROM processed_messages WHERE message_id = ?1 AND status = 'pending'",
+            ),
+        };
         tokio::task::spawn_blocking(move || {
             let mut guard = conn
                 .lock()
                 .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
             let tx = guard.transaction()?;
-            tx.execute(
-                "UPDATE processed_messages
-                 SET attempts = attempts + 1
-                 WHERE message_id = ?1 AND status = 'pending'",
-                params![msg_id],
-            )?;
+            tx.execute(update_sql, params![msg_id])?;
             let attempts: Option<i64> = tx
-                .query_row(
-                    "SELECT attempts FROM processed_messages WHERE message_id = ?1 AND status = 'pending'",
-                    params![msg_id],
-                    |row| row.get(0),
-                )
+                .query_row(select_sql, params![msg_id], |row| row.get(0))
                 .optional()?;
             let result = match attempts {
                 Some(n) => {
@@ -1346,6 +1376,12 @@ fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageErr
             [],
         )?;
     }
+    if !cols.iter().any(|c| c == "config_attempts") {
+        conn.execute(
+            "ALTER TABLE processed_messages ADD COLUMN config_attempts INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     if !cols.iter().any(|c| c == "completed_at") {
         conn.execute(
             "ALTER TABLE processed_messages ADD COLUMN completed_at INTEGER",
@@ -1353,6 +1389,12 @@ fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageErr
         )?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AttemptColumn {
+    Delivery,
+    Config,
 }
 
 fn hash_sender(sender: &str) -> String {
@@ -1469,6 +1511,72 @@ mod tests {
             attempts, 4,
             "failed terminal update must roll back attempt increment atomically"
         );
+    }
+
+    #[tokio::test]
+    async fn record_config_retry_tracks_separate_budget_and_migrates_legacy_schema() {
+        let tmp = tempfile::NamedTempFile::new().expect("temp db");
+        let path = tmp.path().to_string_lossy().to_string();
+
+        // Seed a legacy DB without `config_attempts` column to verify idempotent migration.
+        {
+            let legacy = Connection::open(&path).expect("legacy conn");
+            legacy
+                .execute_batch(
+                    "CREATE TABLE processed_messages (
+                         message_id TEXT PRIMARY KEY,
+                         phone_id TEXT NOT NULL DEFAULT '',
+                         sender TEXT NOT NULL DEFAULT '',
+                         body TEXT NOT NULL DEFAULT '',
+                         status TEXT NOT NULL DEFAULT 'completed',
+                         attempts INTEGER NOT NULL DEFAULT 0,
+                         received_at INTEGER NOT NULL,
+                         completed_at INTEGER
+                     );
+                     INSERT INTO processed_messages (message_id, phone_id, sender, body, status, attempts, received_at)
+                     VALUES ('wamid.cfg.legacy', 'phone_cfg', '919111111111', 'kurti', 'pending', 0, 1700000000);",
+                )
+                .expect("seed legacy schema");
+        }
+
+        let store = StateStore::open(&path).expect("open migrated sqlite");
+        assert_eq!(
+            store
+                .record_config_retry("wamid.cfg.legacy", 2)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        // Reopening (simulated restart/recovery) must preserve `config_attempts = 1` and `attempts = 0`.
+        drop(store);
+        let reopened = StateStore::open(&path).expect("reopen sqlite");
+        assert_eq!(
+            reopened
+                .record_config_retry("wamid.cfg.legacy", 2)
+                .await
+                .unwrap(),
+            None,
+            "second config retry must exhaust max_config_attempts=2 across restart"
+        );
+
+        let verify = Connection::open(&path).expect("verify conn");
+        let (status, attempts, config_attempts, sender, body): (String, i64, i64, String, String) =
+            verify
+                .query_row(
+                    "SELECT status, attempts, config_attempts, sender, body
+                     FROM processed_messages WHERE message_id = 'wamid.cfg.legacy'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .expect("read finalized row");
+        assert_eq!(status, "failed");
+        assert_eq!(
+            attempts, 0,
+            "config retry exhaustion must never consume delivery attempts budget"
+        );
+        assert_eq!(config_attempts, 2);
+        assert!(sender.is_empty());
+        assert!(body.is_empty());
     }
 
     #[test]

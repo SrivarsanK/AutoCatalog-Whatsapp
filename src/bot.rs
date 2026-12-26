@@ -31,9 +31,10 @@ pub enum DeliveryDisposition {
     Delivered,
     /// Both reply and fallback failed due to a transient error eligible for bounded durable retry.
     RetryableFailure,
-    /// Pre-send configuration conflict (e.g., repeated concurrent Meta `catalog_id` change before
-    /// any Meta delivery was attempted): halt `(owner, sender)` for ordered FIFO replay without
-    /// consuming the attempted-delivery retry budget or erasing the message payload.
+    /// Pre-send configuration conflict (e.g., active Meta `catalog_id` changed before any Meta
+    /// HTTP POST occurred): halt `(owner, sender)` for bounded ordered FIFO replay (re-fetching
+    /// catalog and re-selecting products from scratch) without consuming the attempted-delivery
+    /// failure budget or sending fallback text.
     ConfigRetry,
     /// Permanent transport error (e.g. Meta 4xx) that should not be retried indefinitely.
     PermanentFailure,
@@ -437,28 +438,26 @@ impl BotEngine {
                     {
                         Ok(grounded) => {
                             if !grounded.products.is_empty() {
-                                let (effective_mode, error, disposition) = self
-                                    .send_catalog_bound_or_fallback(
+                                let reply = build_ai_grounded_reply(
+                                    sender,
+                                    &grounded.intro_message,
+                                    &grounded.products,
+                                    lang,
+                                    &reply_mode,
+                                );
+                                let (error, disposition) = self
+                                    .send_or_fallback(
                                         owner_phone_id,
                                         sender,
                                         lang,
-                                        mode_override.as_ref(),
-                                        |mode| {
-                                            build_ai_grounded_reply(
-                                                sender,
-                                                &grounded.intro_message,
-                                                &grounded.products,
-                                                lang,
-                                                mode,
-                                            )
-                                        },
+                                        &reply,
                                         transport,
                                         context,
                                     )
                                     .await;
                                 return BotOutcome {
                                     language: lang,
-                                    reply_mode: effective_mode,
+                                    reply_mode,
                                     rate_limited: false,
                                     matched_count: grounded.products.len(),
                                     catalog_count,
@@ -525,22 +524,15 @@ impl BotEngine {
 
         let results = search_products(&products, &normalized);
         let matched_count = results.len();
+        let reply = build_catalog_reply(sender, &normalized, &results, lang, &reply_mode);
 
-        let (effective_mode, error, disposition) = self
-            .send_catalog_bound_or_fallback(
-                owner_phone_id,
-                sender,
-                lang,
-                mode_override.as_ref(),
-                |mode| build_catalog_reply(sender, &normalized, &results, lang, mode),
-                transport,
-                context,
-            )
+        let (error, disposition) = self
+            .send_or_fallback(owner_phone_id, sender, lang, &reply, transport, context)
             .await;
 
         BotOutcome {
             language: lang,
-            reply_mode: effective_mode,
+            reply_mode,
             rate_limited: false,
             matched_count,
             catalog_count,
@@ -549,87 +541,6 @@ impl BotEngine {
             ai_used: false,
             ai_model: None,
             ai_fallback_reason,
-        }
-    }
-
-    /// Build a product reply using the freshest `ReplyMode` (including current `catalog_id`),
-    /// and if `DynamicWhatsAppTransport` reports `TransportError::CatalogChanged` because a
-    /// merchant replaced or cleared `catalog_id` mid-flight, rebuild ONCE against the current
-    /// `ReplyMode` before sending. If a second concurrent catalog switch invalidates the rebuilt
-    /// reply too, return `DeliveryDisposition::RetryableFailure` directly (without sending a
-    /// localized error fallback) so the dispatcher halts `(owner, sender)` under `PendingReplay`
-    /// and retries strictly in FIFO order without stranding or reordering messages.
-    #[allow(clippy::too_many_arguments)]
-    async fn send_catalog_bound_or_fallback<F>(
-        &self,
-        owner_phone_id: Option<&str>,
-        sender: &str,
-        lang: Lang,
-        mode_override: Option<&ReplyMode>,
-        build_reply: F,
-        transport: &dyn WhatsAppTransport,
-        context: DispatchContext,
-    ) -> (ReplyMode, Option<String>, DeliveryDisposition)
-    where
-        F: Fn(&ReplyMode) -> OutboundReply,
-    {
-        let mut active_mode = mode_override
-            .cloned()
-            .unwrap_or_else(|| self.default_reply_mode());
-        let reply = build_reply(&active_mode);
-        let first_res = match owner_phone_id {
-            Some(pid) => transport.send_for_owner(pid, &reply).await,
-            None => transport.send(&reply).await,
-        };
-        match first_res {
-            Ok(()) => (active_mode, None, DeliveryDisposition::Delivered),
-            Err(TransportError::CatalogChanged) if mode_override.is_none() => {
-                active_mode = self.default_reply_mode();
-                let rebuilt = build_reply(&active_mode);
-                let second_res = match owner_phone_id {
-                    Some(pid) => transport.send_for_owner(pid, &rebuilt).await,
-                    None => transport.send(&rebuilt).await,
-                };
-                match second_res {
-                    Ok(()) => (active_mode, None, DeliveryDisposition::Delivered),
-                    Err(err @ TransportError::CatalogChanged) => (
-                        active_mode,
-                        Some(err.to_string()),
-                        DeliveryDisposition::ConfigRetry,
-                    ),
-                    Err(second_err) => {
-                        let (err, disp) = self
-                            .handle_primary_send_error(
-                                owner_phone_id,
-                                sender,
-                                lang,
-                                second_err,
-                                transport,
-                                context,
-                            )
-                            .await;
-                        (active_mode, err, disp)
-                    }
-                }
-            }
-            Err(err @ TransportError::CatalogChanged) => (
-                active_mode,
-                Some(err.to_string()),
-                DeliveryDisposition::ConfigRetry,
-            ),
-            Err(primary_err) => {
-                let (err, disp) = self
-                    .handle_primary_send_error(
-                        owner_phone_id,
-                        sender,
-                        lang,
-                        primary_err,
-                        transport,
-                        context,
-                    )
-                    .await;
-                (active_mode, err, disp)
-            }
         }
     }
 
@@ -691,11 +602,18 @@ impl BotEngine {
                 DeliveryDisposition::DeferredForOwner,
             );
         }
-        if matches!(primary_err, TransportError::CatalogChanged) {
-            return (
-                Some(primary_err.to_string()),
-                DeliveryDisposition::ConfigRetry,
-            );
+        if let TransportError::CatalogChanged { delivery_attempted } = primary_err {
+            let msg = primary_err.to_string();
+            let disposition = if delivery_attempted {
+                tracing::warn!(
+                    error = %msg,
+                    "Active Meta catalog_id changed after a delivery POST was attempted; counting toward durable retry budget without fallback text"
+                );
+                DeliveryDisposition::RetryableFailure
+            } else {
+                DeliveryDisposition::ConfigRetry
+            };
+            return (Some(msg), disposition);
         }
         let primary_retryable = primary_err.is_retryable();
         let msg = primary_err.to_string();
@@ -708,9 +626,8 @@ impl BotEngine {
         let disposition = match fallback_disp {
             DeliveryDisposition::Delivered => DeliveryDisposition::Delivered,
             DeliveryDisposition::DeferredForOwner => DeliveryDisposition::DeferredForOwner,
-            DeliveryDisposition::ConfigRetry => DeliveryDisposition::ConfigRetry,
             DeliveryDisposition::RetryableFailure => DeliveryDisposition::RetryableFailure,
-            DeliveryDisposition::PermanentFailure => {
+            DeliveryDisposition::ConfigRetry | DeliveryDisposition::PermanentFailure => {
                 if primary_retryable {
                     DeliveryDisposition::RetryableFailure
                 } else {
@@ -743,6 +660,13 @@ impl BotEngine {
         if let Err(err) = send_res {
             if err.is_deferred_ownership() {
                 return DeliveryDisposition::DeferredForOwner;
+            }
+            if let TransportError::CatalogChanged { delivery_attempted } = err {
+                return if delivery_attempted {
+                    DeliveryDisposition::RetryableFailure
+                } else {
+                    DeliveryDisposition::ConfigRetry
+                };
             }
             tracing::error!(error = %err, "Failed to deliver localized fallback error message");
             return if err.is_retryable() {

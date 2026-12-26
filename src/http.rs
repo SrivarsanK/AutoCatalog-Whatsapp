@@ -47,6 +47,7 @@ const DEFAULT_RECOVERY_RETRY_BASE: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_TRACKED_RECOVERY_TIMESTAMPS: usize = 1_024;
 const DEFAULT_MAX_DELIVERY_ATTEMPTS: u32 = 5;
+const DEFAULT_MAX_CONFIG_RETRIES: u32 = 8;
 const STARTUP_REPLAY_CHUNK_SIZE: usize = 128;
 
 #[derive(Debug, Clone)]
@@ -198,6 +199,7 @@ pub struct WebhookDispatcher {
     recovery_notify: Arc<Notify>,
     recovery_retry_base: Duration,
     max_delivery_attempts: u32,
+    max_config_retries: u32,
     channel_capacity: usize,
     recovery_generation: Arc<AtomicU64>,
     /// Single synchronized state for the active recovery fence generation and deferred-webhook
@@ -244,6 +246,7 @@ impl WebhookDispatcher {
             recovery_notify: Arc::new(Notify::new()),
             recovery_retry_base: DEFAULT_RECOVERY_RETRY_BASE,
             max_delivery_attempts: DEFAULT_MAX_DELIVERY_ATTEMPTS,
+            max_config_retries: DEFAULT_MAX_CONFIG_RETRIES,
             channel_capacity,
             recovery_generation: Arc::new(AtomicU64::new(0)),
             recovery_fence: Arc::new(StdMutex::new(RecoveryFenceState::default())),
@@ -269,6 +272,12 @@ impl WebhookDispatcher {
     /// Override max durable delivery attempts for transient transport failures (used in tests).
     pub fn with_max_delivery_attempts(mut self, attempts: u32) -> Self {
         self.max_delivery_attempts = attempts.max(1);
+        self
+    }
+
+    /// Override max durable pre-send configuration retries (used in tests).
+    pub fn with_max_config_retries(mut self, attempts: u32) -> Self {
+        self.max_config_retries = attempts.max(1);
         self
     }
 
@@ -849,13 +858,43 @@ impl WebhookDispatcher {
                             }
                         }
                         DeliveryDisposition::ConfigRetry => {
-                            tracing::warn!(
-                                message_id = %msg.message_id,
-                                "Pre-send Meta catalog selection changed concurrently; halting sender for ordered FIFO replay without consuming delivery failure budget"
-                            );
-                            halt_reason = Some(HaltedReason::PendingReplay {
-                                initial_delay: dispatcher.recovery_retry_base,
-                            });
+                            match dispatcher
+                                .record_config_retry_with_retries(
+                                    &msg.message_id,
+                                    dispatcher.max_config_retries,
+                                )
+                                .await
+                            {
+                                Ok(Some(config_attempt)) => {
+                                    let shift = config_attempt.saturating_sub(1).min(4);
+                                    let delay = dispatcher
+                                        .recovery_retry_base
+                                        .saturating_mul(1u32 << shift)
+                                        .min(MAX_RECOVERY_RETRY_BACKOFF);
+                                    tracing::warn!(
+                                        message_id = %msg.message_id,
+                                        config_attempt,
+                                        max_config_retries = dispatcher.max_config_retries,
+                                        retry_ms = delay.as_millis() as u64,
+                                        "Pre-send Meta catalog selection changed concurrently; halting sender for bounded ordered FIFO replay without consuming delivery failure budget"
+                                    );
+                                    halt_reason = Some(HaltedReason::PendingReplay {
+                                        initial_delay: delay,
+                                    });
+                                }
+                                Ok(None) => {
+                                    tracing::error!(
+                                        message_id = %msg.message_id,
+                                        max_config_retries = dispatcher.max_config_retries,
+                                        "Exhausted durable pre-send catalog configuration retries; finalized message as failed without consuming delivery failure budget"
+                                    );
+                                }
+                                Err(()) => {
+                                    halt_reason = Some(HaltedReason::PendingReplay {
+                                        initial_delay: dispatcher.recovery_retry_base,
+                                    });
+                                }
+                            }
                         }
                         DeliveryDisposition::RetryableFailure => {
                             match dispatcher
@@ -1476,6 +1515,35 @@ impl WebhookDispatcher {
                 }
             }
         }
+    }
+
+    async fn record_config_retry_with_retries(
+        &self,
+        message_id: &str,
+        max_config_attempts: u32,
+    ) -> Result<Option<u32>, ()> {
+        for (idx, delay_ms) in COMPLETION_RETRY_BACKOFFS_MS.iter().enumerate() {
+            match self
+                .storage
+                .record_config_retry(message_id, max_config_attempts)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    tracing::error!(
+                        message_id = %message_id,
+                        attempt = idx + 1,
+                        error = %err,
+                        "Failed to record pre-send configuration retry attempt in SQLite"
+                    );
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                }
+            }
+        }
+        self.storage
+            .record_config_retry(message_id, max_config_attempts)
+            .await
+            .map_err(|_| ())
     }
 
     async fn record_retryable_failure_with_retries(

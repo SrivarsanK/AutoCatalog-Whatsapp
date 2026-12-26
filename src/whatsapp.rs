@@ -191,7 +191,7 @@ pub enum TransportError {
     )]
     OwnerMismatch { expected: String, active: String },
     #[error("active Meta Commerce catalog_id changed after reply was built")]
-    CatalogChanged,
+    CatalogChanged { delivery_attempted: bool },
     #[error("WhatsApp HTTP request failed: {0}")]
     Network(String),
     #[error("Meta Graph API returned HTTP {status}: {body}")]
@@ -208,7 +208,7 @@ impl TransportError {
             Self::NotConfigured
             | Self::LiveDeliveryPaused
             | Self::OwnerMismatch { .. }
-            | Self::CatalogChanged => false,
+            | Self::CatalogChanged { .. } => false,
         }
     }
 
@@ -300,10 +300,19 @@ impl MetaCloudTransport {
     {
         let payload = reply.to_meta_json();
         let mut attempt = 0usize;
+        let mut delivery_attempted = false;
 
         loop {
-            check_authority()?;
+            if let Err(err) = check_authority() {
+                return Err(match err {
+                    TransportError::CatalogChanged { .. } => {
+                        TransportError::CatalogChanged { delivery_attempted }
+                    }
+                    other => other,
+                });
+            }
 
+            delivery_attempted = true;
             let res = self
                 .client
                 .post(&self.endpoint_url)
@@ -466,7 +475,9 @@ impl DynamicWhatsAppTransport {
         if let Some(reply_cat_id) = expected_catalog_id
             && snap.catalog_id.as_deref() != Some(reply_cat_id)
         {
-            return Err(TransportError::CatalogChanged);
+            return Err(TransportError::CatalogChanged {
+                delivery_attempted: false,
+            });
         }
         Ok(())
     }

@@ -3,6 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -31,6 +32,7 @@ const KEY_AI_PERSONA: &str = "ai_persona";
 const KEY_AI_MAX_RECS: &str = "ai_max_recommendations";
 const KEY_AI_LAST_STATUS: &str = "ai_last_status";
 const KEY_AI_LAST_TESTED_AT: &str = "ai_last_tested_at";
+const KEY_AI_LAST_STATUS_FP: &str = "ai_last_status_fingerprint";
 
 const KEY_SHEET_CSV_URL: &str = "sheet_csv_url";
 const KEY_SHEET_LAST_SYNC_AT: &str = "sheet_last_sync_at";
@@ -364,6 +366,21 @@ impl RuntimeSettings {
             .map(|n| n.clamp(1, 5))
             .unwrap_or(4);
 
+        let expected_ai_fp = ai_selection_fingerprint(ai_key.as_ref(), &ai_model);
+        let stored_ai_fp = persisted_non_empty(KEY_AI_LAST_STATUS_FP);
+        let ai_status_matches =
+            expected_ai_fp.is_some() && stored_ai_fp.as_deref() == expected_ai_fp.as_deref();
+        let (ai_last_status, ai_last_tested_at) = if ai_status_matches {
+            (
+                persisted_non_empty(KEY_AI_LAST_STATUS),
+                persisted
+                    .get(KEY_AI_LAST_TESTED_AT)
+                    .and_then(|s| s.parse::<i64>().ok()),
+            )
+        } else {
+            (None, None)
+        };
+
         let ai = AiSettingsSnapshot {
             enabled: ai_enabled,
             api_key: ai_key,
@@ -371,10 +388,8 @@ impl RuntimeSettings {
             model: ai_model,
             persona: ai_persona,
             max_recommendations: ai_max_recs,
-            last_status: persisted_non_empty(KEY_AI_LAST_STATUS),
-            last_tested_at: persisted
-                .get(KEY_AI_LAST_TESTED_AT)
-                .and_then(|s| s.parse::<i64>().ok()),
+            last_status: ai_last_status,
+            last_tested_at: ai_last_tested_at,
         };
 
         let catalog = CatalogSettingsSnapshot {
@@ -879,6 +894,7 @@ impl RuntimeSettings {
             next.last_tested_at = None;
             db_updates.push((KEY_AI_LAST_STATUS.to_owned(), None));
             db_updates.push((KEY_AI_LAST_TESTED_AT.to_owned(), None));
+            db_updates.push((KEY_AI_LAST_STATUS_FP.to_owned(), None));
         }
 
         storage.set_settings_batch(db_updates).await?;
@@ -922,10 +938,12 @@ impl RuntimeSettings {
             }
             let now = unix_now_secs();
             let bounded: String = status_summary.chars().take(240).collect();
+            let fp = ai_selection_fingerprint(Some(&api_key), &model);
             storage_owned
                 .set_settings_batch(vec![
                     (KEY_AI_LAST_STATUS.to_owned(), Some(bounded.clone())),
                     (KEY_AI_LAST_TESTED_AT.to_owned(), Some(now.to_string())),
+                    (KEY_AI_LAST_STATUS_FP.to_owned(), fp),
                 ])
                 .await?;
             let mut guard = settings.inner.write().unwrap_or_else(|p| p.into_inner());
@@ -1030,6 +1048,17 @@ pub fn validate_phone_number(field: &str, raw: &str) -> Result<String, SettingsE
         )));
     }
     Ok(digits)
+}
+
+fn ai_selection_fingerprint(api_key: Option<&SecretString>, model: &str) -> Option<String> {
+    let key = api_key
+        .map(|k| k.expose().trim())
+        .filter(|k| !k.is_empty())?;
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(key.as_bytes());
+    Some(hex::encode(hasher.finalize()))
 }
 
 fn unix_now_secs() -> i64 {
