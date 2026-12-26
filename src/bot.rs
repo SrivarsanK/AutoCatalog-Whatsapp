@@ -551,7 +551,10 @@ impl BotEngine {
     /// Build a product reply using the freshest `ReplyMode` (including current `catalog_id`),
     /// and if `DynamicWhatsAppTransport` reports `TransportError::CatalogChanged` because a
     /// merchant replaced or cleared `catalog_id` mid-flight, rebuild ONCE against the current
-    /// `ReplyMode` before sending so a stale Meta Commerce catalog ID is never transmitted.
+    /// `ReplyMode` before sending. If a second concurrent catalog switch invalidates the rebuilt
+    /// reply too, return `DeliveryDisposition::RetryableFailure` directly (without sending a
+    /// localized error fallback) so the dispatcher halts `(owner, sender)` under `PendingReplay`
+    /// and retries strictly in FIFO order without stranding or reordering messages.
     #[allow(clippy::too_many_arguments)]
     async fn send_catalog_bound_or_fallback<F>(
         &self,
@@ -579,11 +582,37 @@ impl BotEngine {
             Err(TransportError::CatalogChanged) if mode_override.is_none() => {
                 active_mode = self.default_reply_mode();
                 let rebuilt = build_reply(&active_mode);
-                let (err, disp) = self
-                    .send_or_fallback(owner_phone_id, sender, lang, &rebuilt, transport, context)
-                    .await;
-                (active_mode, err, disp)
+                let second_res = match owner_phone_id {
+                    Some(pid) => transport.send_for_owner(pid, &rebuilt).await,
+                    None => transport.send(&rebuilt).await,
+                };
+                match second_res {
+                    Ok(()) => (active_mode, None, DeliveryDisposition::Delivered),
+                    Err(err @ TransportError::CatalogChanged) => (
+                        active_mode,
+                        Some(err.to_string()),
+                        DeliveryDisposition::RetryableFailure,
+                    ),
+                    Err(second_err) => {
+                        let (err, disp) = self
+                            .handle_primary_send_error(
+                                owner_phone_id,
+                                sender,
+                                lang,
+                                second_err,
+                                transport,
+                                context,
+                            )
+                            .await;
+                        (active_mode, err, disp)
+                    }
+                }
             }
+            Err(err @ TransportError::CatalogChanged) => (
+                active_mode,
+                Some(err.to_string()),
+                DeliveryDisposition::RetryableFailure,
+            ),
             Err(primary_err) => {
                 let (err, disp) = self
                     .handle_primary_send_error(
@@ -656,6 +685,12 @@ impl BotEngine {
             return (
                 Some(primary_err.to_string()),
                 DeliveryDisposition::DeferredForOwner,
+            );
+        }
+        if matches!(primary_err, TransportError::CatalogChanged) {
+            return (
+                Some(primary_err.to_string()),
+                DeliveryDisposition::RetryableFailure,
             );
         }
         let primary_retryable = primary_err.is_retryable();

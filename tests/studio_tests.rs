@@ -2941,11 +2941,61 @@ async fn saving_ai_key_without_enabled_flag_stays_disabled_across_restart() {
 
 #[tokio::test]
 async fn stale_native_catalog_id_rejected_and_rebuilt_before_delivery() {
+    use autocatalog_whatsapp::bot::{BotEngine, DeliveryDisposition, DispatchContext};
+    use autocatalog_whatsapp::catalog::CatalogStore;
+    use autocatalog_whatsapp::rate_limit::KeyedLimiter;
     use autocatalog_whatsapp::settings::{RuntimeSettings, WhatsAppSettingsPatch};
     use autocatalog_whatsapp::storage::StateStore;
     use autocatalog_whatsapp::whatsapp::{
-        DynamicWhatsAppTransport, OutboundReply, TransportError, TransportKind, WhatsAppTransport,
+        AdminNotifier, BoxFuture, DynamicWhatsAppTransport, OutboundReply, ReplyMode,
+        TransportError, TransportKind, WhatsAppTransport,
     };
+
+    /// Wraps `DynamicWhatsAppTransport` and rotates `catalog_id` right before the first `N`
+    /// send attempts so `BotEngine` experiences a real mid-flight catalog switch after building
+    /// its native Meta reply.
+    struct CatalogSwitchInterceptor {
+        inner: DynamicWhatsAppTransport,
+        settings: Arc<RuntimeSettings>,
+        storage: StateStore,
+        next_ids: std::sync::Mutex<std::collections::VecDeque<String>>,
+    }
+
+    impl WhatsAppTransport for CatalogSwitchInterceptor {
+        fn send<'a>(
+            &'a self,
+            reply: &'a OutboundReply,
+        ) -> BoxFuture<'a, Result<(), TransportError>> {
+            self.send_for_owner("100555", reply)
+        }
+
+        fn check_owner_active(&self, owner_phone_id: &str) -> Result<(), TransportError> {
+            self.inner.check_owner_active(owner_phone_id)
+        }
+
+        fn send_for_owner<'a>(
+            &'a self,
+            owner_phone_id: &'a str,
+            reply: &'a OutboundReply,
+        ) -> BoxFuture<'a, Result<(), TransportError>> {
+            Box::pin(async move {
+                let next_cat = self.next_ids.lock().expect("ids").pop_front();
+                if let Some(cat_id) = next_cat {
+                    self.settings
+                        .update_whatsapp(
+                            &self.storage,
+                            WhatsAppSettingsPatch {
+                                catalog_id: Some(cat_id),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("switch catalog_id");
+                }
+                self.inner.send_for_owner(owner_phone_id, reply).await
+            })
+        }
+    }
 
     let sent_payloads = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
     let sp = Arc::clone(&sent_payloads);
@@ -2980,48 +3030,88 @@ async fn stale_native_catalog_id_rejected_and_rebuilt_before_delivery() {
         RuntimeSettings::load(&cfg, &storage, TransportKind::MetaCloud).expect("settings"),
     );
     let client = autocatalog_whatsapp::build_http_client().expect("http");
-    let transport = DynamicWhatsAppTransport::new(client, &meta_base, Arc::clone(&settings));
+    let bot = BotEngine::new(
+        Arc::new(CatalogStore::bundled(300)),
+        storage.clone(),
+        Arc::new(AdminNotifier::new(None)),
+        KeyedLimiter::per_minute(60),
+        ReplyMode::NativeMeta {
+            catalog_id: "cat_old_111".to_owned(),
+        },
+        None,
+    )
+    .with_runtime_settings(Arc::clone(&settings));
 
-    // Switch catalog_id to a new catalog before sending a reply built for cat_old_111.
-    settings
-        .update_whatsapp(
-            &storage,
-            WhatsAppSettingsPatch {
-                catalog_id: Some("cat_new_222".to_owned()),
-                ..Default::default()
-            },
+    // Part A: Single mid-flight switch (`cat_old_111` -> `cat_new_222`) inside `BotEngine`:
+    // first send fails with `CatalogChanged`, BotEngine automatically rebuilds for `cat_new_222`
+    // and delivers exactly 1 payload carrying `cat_new_222` (never `cat_old_111`)!
+    let interceptor_one = CatalogSwitchInterceptor {
+        inner: DynamicWhatsAppTransport::new(client.clone(), &meta_base, Arc::clone(&settings)),
+        settings: Arc::clone(&settings),
+        storage: storage.clone(),
+        next_ids: std::sync::Mutex::new(std::collections::VecDeque::from([
+            "cat_new_222".to_owned()
+        ])),
+    };
+    let outcome_one = bot
+        .handle_message_for_owner(
+            Some("100555"),
+            "919876543210",
+            "jaipur cotton kurti",
+            &interceptor_one,
+            None,
+            None,
+            DispatchContext::Live,
         )
-        .await
-        .expect("switch catalog_id");
-
-    let stale_reply = OutboundReply::SingleProduct {
-        to: "919876543210".to_owned(),
-        catalog_id: "cat_old_111".to_owned(),
-        sku: "SKU-101".to_owned(),
-        body_text: "Details".to_owned(),
-    };
-    let err = transport.send_for_owner("100555", &stale_reply).await;
-    assert!(
-        matches!(err, Err(TransportError::CatalogChanged)),
-        "stale native catalog_id must be rejected with CatalogChanged, got: {err:?}"
-    );
-    assert!(sent_payloads.lock().await.is_empty());
-
-    // Rebuilt reply targeting cat_new_222 succeeds cleanly.
-    let fresh_reply = OutboundReply::SingleProduct {
-        to: "919876543210".to_owned(),
-        catalog_id: "cat_new_222".to_owned(),
-        sku: "SKU-101".to_owned(),
-        body_text: "Details".to_owned(),
-    };
-    transport
-        .send_for_owner("100555", &fresh_reply)
-        .await
-        .expect("fresh catalog_id send ok");
-    assert_eq!(sent_payloads.lock().await.len(), 1);
+        .await;
+    assert_eq!(outcome_one.disposition, DeliveryDisposition::Delivered);
     assert_eq!(
-        sent_payloads.lock().await[0]["interactive"]["action"]["catalog_id"],
-        "cat_new_222"
+        outcome_one.reply_mode,
+        ReplyMode::NativeMeta {
+            catalog_id: "cat_new_222".to_owned()
+        }
+    );
+    {
+        let payloads = sent_payloads.lock().await;
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0]["interactive"]["action"]["catalog_id"], "cat_new_222",
+            "BotEngine must rebuild stale native reply for cat_new_222 before Meta delivery"
+        );
+    }
+
+    // Part B: Back-to-back switches invalidating BOTH initial and rebuilt sends MUST return
+    // `DeliveryDisposition::RetryableFailure` (NOT `DeferredForOwner` and NOT sending fallback
+    // text!) so the dispatcher halts `(owner, sender)` for durable ordered FIFO replay!
+    let interceptor_two = CatalogSwitchInterceptor {
+        inner: DynamicWhatsAppTransport::new(client, &meta_base, Arc::clone(&settings)),
+        settings: Arc::clone(&settings),
+        storage: storage.clone(),
+        next_ids: std::sync::Mutex::new(std::collections::VecDeque::from([
+            "cat_v3_333".to_owned(),
+            "cat_v4_444".to_owned(),
+        ])),
+    };
+    let outcome_two = bot
+        .handle_message_for_owner(
+            Some("100555"),
+            "919876543211",
+            "jaipur cotton kurti",
+            &interceptor_two,
+            None,
+            None,
+            DispatchContext::Live,
+        )
+        .await;
+    assert_eq!(
+        outcome_two.disposition,
+        DeliveryDisposition::RetryableFailure,
+        "rebuilt send invalidated by a second catalog switch must trigger durable FIFO retry"
+    );
+    assert_eq!(
+        sent_payloads.lock().await.len(),
+        1,
+        "neither stale native payload nor localized fallback text may be sent on CatalogChanged"
     );
 }
 

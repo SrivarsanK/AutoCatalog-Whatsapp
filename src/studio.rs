@@ -670,28 +670,37 @@ async fn whatsapp_test_send_handler(
 
     // Re-check credential identity under `mutation_lock` before recording `last_test_status` so
     // neither a verify-only request nor an in-flight POST that finishes after a credential switch
-    // can pollute the newly selected credentials' status; also mark superseded results clearly.
-    if !report.credentials_changed
-        && matches!(
-            state
-                .studio
-                .settings
-                .record_whatsapp_test_if_matching(
-                    &state.storage,
-                    &phone_id,
-                    &api_version,
-                    &wa_token,
-                    report.summary.clone(),
-                )
-                .await,
-            Ok(false)
-        )
-    {
-        report.credentials_changed = true;
-        report.summary = format!(
-            "{} (Superseded: WhatsApp credentials changed before test completed; status not saved to new selection.)",
-            report.summary
-        );
+    // can pollute the newly selected credentials' status; also mark superseded results clearly
+    // and surface any storage write failure without misclassifying it as a credential change.
+    if !report.credentials_changed {
+        match state
+            .studio
+            .settings
+            .record_whatsapp_test_if_matching(
+                &state.storage,
+                &phone_id,
+                &api_version,
+                &wa_token,
+                report.summary.clone(),
+            )
+            .await
+        {
+            Ok(false) => {
+                report.credentials_changed = true;
+                report.summary = format!(
+                    "{} (Superseded: WhatsApp credentials changed before test completed; status not saved to new selection.)",
+                    report.summary
+                );
+            }
+            Ok(true) => {}
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to persist WhatsApp test status");
+                report.summary = format!(
+                    "{} (Test status was not saved: storage write failed.)",
+                    report.summary
+                );
+            }
+        }
     }
 
     let status = if report.credentials_changed {

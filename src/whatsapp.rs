@@ -212,13 +212,10 @@ impl TransportError {
         }
     }
 
-    /// True when live delivery was paused, the active business phone_id changed, or the Meta
-    /// catalog selection changed concurrently while queued, so the row stays pending untouched.
+    /// True when live delivery was paused or the active business phone_id changed while a
+    /// previously accepted message was queued, so the row must stay durably pending untouched.
     pub fn is_deferred_ownership(&self) -> bool {
-        matches!(
-            self,
-            Self::LiveDeliveryPaused | Self::OwnerMismatch { .. } | Self::CatalogChanged
-        )
+        matches!(self, Self::LiveDeliveryPaused | Self::OwnerMismatch { .. })
     }
 }
 

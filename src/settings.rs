@@ -742,7 +742,9 @@ impl RuntimeSettings {
     /// Persist `last_test_status` and `last_test_at` ONLY if the tested credential selection
     /// (`phone_id`, `meta_api_version`, `wa_token`) still matches under `mutation_lock`
     /// (deliberately independent of `live_mode` so deliberate tests while automation is paused
-    /// still record). Returns `Ok(true)` when persisted and `Ok(false)` when superseded.
+    /// still record). Runs lock + identity check + SQLite commit + in-memory publish in a single
+    /// cancel-safe spawned task so an HTTP client disconnect after SQLite commit never leaves
+    /// in-memory status stale. Returns `Ok(true)` when persisted and `Ok(false)` when superseded.
     pub async fn record_whatsapp_test_if_matching(
         &self,
         storage: &StateStore,
@@ -751,34 +753,41 @@ impl RuntimeSettings {
         expected_wa_token: &SecretString,
         status_summary: String,
     ) -> Result<bool, StorageError> {
-        let _mutation_guard = self.mutation_lock.lock().await;
-        {
-            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-            let still_matches = guard.run_mode != RunMode::SimulatorOnly
-                && guard.whatsapp.phone_id.as_deref() == Some(expected_phone_id)
-                && guard.whatsapp.meta_api_version == expected_api_version
-                && guard.whatsapp.wa_token.as_ref().is_some_and(|tok| {
-                    crate::http::verify_token_constant_time(
-                        tok.expose(),
-                        expected_wa_token.expose(),
-                    )
-                });
-            if !still_matches {
-                return Ok(false);
+        let settings = self.clone();
+        let storage_owned = storage.clone();
+        let phone_id = expected_phone_id.to_owned();
+        let api_version = expected_api_version.to_owned();
+        let wa_token = expected_wa_token.clone();
+
+        tokio::spawn(async move {
+            let _mutation_guard = settings.mutation_lock.lock().await;
+            {
+                let guard = settings.inner.read().unwrap_or_else(|p| p.into_inner());
+                let still_matches = guard.run_mode != RunMode::SimulatorOnly
+                    && guard.whatsapp.phone_id.as_deref() == Some(phone_id.as_str())
+                    && guard.whatsapp.meta_api_version == api_version
+                    && guard.whatsapp.wa_token.as_ref().is_some_and(|tok| {
+                        crate::http::verify_token_constant_time(tok.expose(), wa_token.expose())
+                    });
+                if !still_matches {
+                    return Ok(false);
+                }
             }
-        }
-        let now = unix_now_secs();
-        let bounded: String = status_summary.chars().take(240).collect();
-        storage
-            .set_settings_batch(vec![
-                (KEY_WA_LAST_TEST_STATUS.to_owned(), Some(bounded.clone())),
-                (KEY_WA_LAST_TEST_AT.to_owned(), Some(now.to_string())),
-            ])
-            .await?;
-        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        guard.whatsapp.last_test_status = Some(bounded);
-        guard.whatsapp.last_test_at = Some(now);
-        Ok(true)
+            let now = unix_now_secs();
+            let bounded: String = status_summary.chars().take(240).collect();
+            storage_owned
+                .set_settings_batch(vec![
+                    (KEY_WA_LAST_TEST_STATUS.to_owned(), Some(bounded.clone())),
+                    (KEY_WA_LAST_TEST_AT.to_owned(), Some(now.to_string())),
+                ])
+                .await?;
+            let mut guard = settings.inner.write().unwrap_or_else(|p| p.into_inner());
+            guard.whatsapp.last_test_status = Some(bounded);
+            guard.whatsapp.last_test_at = Some(now);
+            Ok(true)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
     /// Validate, persist to SQLite, and hot-apply Gemini AI settings without restart.
