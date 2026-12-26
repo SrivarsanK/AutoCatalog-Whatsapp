@@ -33,11 +33,6 @@ async fn main() {
     };
 
     let mode_str = config.run_mode.as_str();
-    let catalog_mode = if config.has_native_catalog() {
-        "native_meta"
-    } else {
-        "text_card_fallback"
-    };
 
     let state = match build_app_state(config) {
         Ok(s) => s,
@@ -47,9 +42,15 @@ async fn main() {
         }
     };
 
-    let transport_kind = state.transport_kind;
+    let transport_kind = state.studio.settings.effective_transport_kind();
     let transport_str = transport_kind.as_str();
-    let owner_phone_id = state.config.phone_id.clone().unwrap_or_default();
+    let catalog_mode = state.studio.settings.effective_reply_mode().as_str();
+    let owner_phone_id = state
+        .studio
+        .settings
+        .whatsapp_snapshot()
+        .phone_id
+        .unwrap_or_default();
     let dispatcher = state.dispatcher.clone();
     let storage = state.storage.clone();
 

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::catalog::Product;
 use crate::i18n::Lang;
 
 const PRUNE_EVERY_N_CLAIMS: u64 = 64;
@@ -27,6 +29,14 @@ pub struct PendingWebhookMessage {
     pub text: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CatalogSnapshot {
+    pub items: Vec<Product>,
+    pub revision: u64,
+    pub has_sheet_source: bool,
+    pub synced_at: i64,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("SQLite error: {0}")]
@@ -43,6 +53,16 @@ pub enum StorageError {
         "found {0} legacy pending webhook message(s) without an owning phone_id; either assign their verified owner (`UPDATE processed_messages SET phone_id = '<PHONE_ID>' WHERE status = 'pending' AND phone_id = ''`) or clear abandoned test rows (`DELETE FROM processed_messages WHERE status = 'pending' AND phone_id = ''`) before starting live recovery"
     )]
     UnownedPendingMigration(usize),
+    #[error("live webhook intake deferred while inbox recovery or mode transition is active")]
+    RecoveryFenced,
+    #[error("product SKU `{0}` already exists")]
+    DuplicateSku(String),
+    #[error("product SKU `{0}` was not found")]
+    NotFound(String),
+    #[error("catalog reached maximum capacity ({0} products)")]
+    CatalogFull(usize),
+    #[error("catalog export exceeds maximum supported size ({0} bytes)")]
+    CatalogSizeExceeded(usize),
 }
 
 /// Persistent SQLite store for hashed per-user language preferences and
@@ -119,7 +139,28 @@ impl StateStore {
                  completed_at INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_processed_messages_received_at
-                 ON processed_messages(received_at);",
+                 ON processed_messages(received_at);
+             CREATE TABLE IF NOT EXISTS merchant_settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS catalog_items (
+                 sku TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 category TEXT NOT NULL DEFAULT '',
+                 description TEXT NOT NULL DEFAULT '',
+                 keywords TEXT NOT NULL DEFAULT '',
+                 price REAL,
+                 currency TEXT NOT NULL DEFAULT 'INR',
+                 stock INTEGER,
+                 image_url TEXT,
+                 upi_link TEXT,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_catalog_items_sort
+                 ON catalog_items(sort_order, sku);",
         )?;
 
         // Migrate legacy schemas BEFORE creating indexes that reference newly added columns.
@@ -491,6 +532,42 @@ impl StateStore {
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
 
+    /// Load a single webhook row only if it is still `status = 'pending'` and owned by `phone_id`.
+    /// Used by runtime reactivation recovery after waiting on an in-flight worker so completed
+    /// rows are never replayed while deferred rows are cleanly resumed.
+    pub async fn load_pending_message_by_id(
+        &self,
+        phone_id: &str,
+        message_id: &str,
+    ) -> Result<Option<PendingWebhookMessage>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let owner_phone_id = phone_id.to_owned();
+        let msg_id = message_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let row = guard
+                .query_row(
+                    "SELECT message_id, sender, body
+                     FROM processed_messages
+                     WHERE message_id = ?1 AND status = 'pending' AND phone_id = ?2 AND sender != ''",
+                    params![msg_id, owner_phone_id],
+                    |row| {
+                        Ok(PendingWebhookMessage {
+                            message_id: row.get(0)?,
+                            sender: row.get(1)?,
+                            text: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
     /// Load up to `limit` unfinished (`status = 'pending'`) webhook messages for a single sender
     /// owned by `phone_id` in exact insertion (`rowid ASC`) order for bounded halted-sender recovery.
     pub async fn load_pending_messages_for_sender_limit(
@@ -602,6 +679,635 @@ impl StateStore {
         .await
         .map_err(|e| StorageError::Worker(e.to_string()))?
     }
+
+    /// Synchronously read all persisted merchant settings (used once during startup wiring).
+    pub fn get_all_settings_blocking(&self) -> Result<HashMap<String, String>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+        let mut stmt = guard.prepare("SELECT key, value FROM merchant_settings")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(rows)
+    }
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let key_owned = key.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let val: Option<String> = guard
+                .query_row(
+                    "SELECT value FROM merchant_settings WHERE key = ?1",
+                    params![key_owned],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(val)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    pub async fn get_all_settings(&self) -> Result<HashMap<String, String>, StorageError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.get_all_settings_blocking())
+            .await
+            .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Atomically upsert or delete a batch of `merchant_settings` key-value pairs.
+    pub async fn set_settings_batch(
+        &self,
+        updates: Vec<(String, Option<String>)>,
+    ) -> Result<(), StorageError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let conn = Arc::clone(&self.conn);
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let tx = guard.transaction()?;
+            for (key, value) in updates {
+                match value {
+                    Some(v) => {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
+                             VALUES (?1, ?2, ?3)",
+                            params![key, v, now],
+                        )?;
+                    }
+                    None => {
+                        tx.execute("DELETE FROM merchant_settings WHERE key = ?1", params![key])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    pub async fn is_catalog_initialized(&self) -> Result<bool, StorageError> {
+        Ok(self.get_setting("catalog_initialized").await?.as_deref() == Some("1"))
+    }
+
+    /// Atomically read all merchant-managed catalog items alongside their committed monotonic
+    /// `catalog_revision` and Sheet source flag under a single SQLite lock.
+    pub async fn load_managed_catalog_snapshot(
+        &self,
+    ) -> Result<Option<CatalogSnapshot>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let initialized: Option<String> = guard
+                .query_row(
+                    "SELECT value FROM merchant_settings WHERE key = 'catalog_initialized'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if initialized.as_deref() != Some("1") {
+                return Ok(None);
+            }
+            let snapshot = read_catalog_snapshot_conn(&guard, unix_now_secs())?;
+            Ok(Some(snapshot))
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Load all merchant-managed catalog products from SQLite in stable order.
+    pub async fn list_catalog_items(&self) -> Result<Vec<Product>, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            read_catalog_items_conn(&guard)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Create a new product in SQLite `catalog_items` and return the committed post-write
+    /// snapshot + monotonic revision from inside the same transaction.
+    pub async fn create_catalog_item(
+        &self,
+        product: &Product,
+        seed_if_empty: Option<Vec<Product>>,
+    ) -> Result<CatalogSnapshot, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let item = product.clone();
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let tx = guard.transaction()?;
+            ensure_catalog_seeded_tx(&tx, seed_if_empty.as_deref(), now)?;
+
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM catalog_items WHERE lower(sku) = lower(?1)",
+                    params![item.sku],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(StorageError::DuplicateSku(item.sku));
+            }
+
+            let current_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM catalog_items", [], |row| row.get(0))?;
+            if usize::try_from(current_count).unwrap_or(usize::MAX)
+                >= crate::catalog::MAX_CATALOG_ITEMS
+            {
+                return Err(StorageError::CatalogFull(crate::catalog::MAX_CATALOG_ITEMS));
+            }
+
+            let next_order: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM catalog_items",
+                [],
+                |row| row.get(0),
+            )?;
+            insert_catalog_row_tx(&tx, &item, next_order, now)?;
+            let rev = bump_catalog_revision_tx(&tx, now)?;
+            let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
+            tx.commit()?;
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Update an existing product by `existing_sku` (supports optional SKU rename) and return
+    /// the committed post-write snapshot + monotonic revision from inside the same transaction.
+    pub async fn update_catalog_item(
+        &self,
+        existing_sku: &str,
+        updated: &Product,
+        seed_if_empty: Option<Vec<Product>>,
+    ) -> Result<CatalogSnapshot, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let target_sku = existing_sku.trim().to_owned();
+        let item = updated.clone();
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let tx = guard.transaction()?;
+            ensure_catalog_seeded_tx(&tx, seed_if_empty.as_deref(), now)?;
+
+            let existing_row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT sku, sort_order FROM catalog_items WHERE lower(sku) = lower(?1)",
+                    params![target_sku],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((canonical_old_sku, sort_order)) = existing_row else {
+                return Err(StorageError::NotFound(target_sku));
+            };
+
+            if !canonical_old_sku.eq_ignore_ascii_case(&item.sku) {
+                let conflict: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM catalog_items WHERE lower(sku) = lower(?1)",
+                        params![item.sku],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if conflict.is_some() {
+                    return Err(StorageError::DuplicateSku(item.sku));
+                }
+                tx.execute(
+                    "DELETE FROM catalog_items WHERE sku = ?1",
+                    params![canonical_old_sku],
+                )?;
+                insert_catalog_row_tx(&tx, &item, sort_order, now)?;
+            } else {
+                tx.execute(
+                    "UPDATE catalog_items
+                     SET sku = ?1, name = ?2, category = ?3, description = ?4, keywords = ?5,
+                         price = ?6, currency = ?7, stock = ?8, image_url = ?9, upi_link = ?10,
+                         updated_at = ?11
+                     WHERE sku = ?12",
+                    params![
+                        item.sku,
+                        item.name,
+                        item.category,
+                        item.description,
+                        item.keywords,
+                        item.price,
+                        item.currency,
+                        item.stock,
+                        item.image_url,
+                        item.upi_link,
+                        now,
+                        canonical_old_sku
+                    ],
+                )?;
+            }
+
+            let rev = bump_catalog_revision_tx(&tx, now)?;
+            let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
+            tx.commit()?;
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Delete a product by SKU from SQLite `catalog_items` and return the committed post-write
+    /// snapshot + monotonic revision from inside the same transaction.
+    pub async fn delete_catalog_item(
+        &self,
+        sku: &str,
+        seed_if_empty: Option<Vec<Product>>,
+    ) -> Result<CatalogSnapshot, StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let target_sku = sku.trim().to_owned();
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let tx = guard.transaction()?;
+            ensure_catalog_seeded_tx(&tx, seed_if_empty.as_deref(), now)?;
+
+            let deleted = tx.execute(
+                "DELETE FROM catalog_items WHERE lower(sku) = lower(?1)",
+                params![target_sku],
+            )?;
+            if deleted == 0 {
+                return Err(StorageError::NotFound(target_sku));
+            }
+            let rev = bump_catalog_revision_tx(&tx, now)?;
+            let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
+            tx.commit()?;
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Atomically replace all SQLite `catalog_items` (and persist Google Sheet sync metadata
+    /// in the exact same transaction, even when `SHEET_CSV_URL` comes from the environment and
+    /// `sheet_url` is `None`).
+    pub async fn replace_all_catalog_items_with_sheet(
+        &self,
+        products: Vec<Product>,
+        sheet_url: Option<String>,
+    ) -> Result<(usize, CatalogSnapshot), StorageError> {
+        self.replace_all_catalog_items_inner(products, sheet_url, true)
+            .await
+    }
+
+    pub async fn replace_all_catalog_items(
+        &self,
+        products: Vec<Product>,
+    ) -> Result<(usize, CatalogSnapshot), StorageError> {
+        self.replace_all_catalog_items_inner(products, None, false)
+            .await
+    }
+
+    async fn replace_all_catalog_items_inner(
+        &self,
+        products: Vec<Product>,
+        sheet_url: Option<String>,
+        record_sheet_sync: bool,
+    ) -> Result<(usize, CatalogSnapshot), StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let tx = guard.transaction()?;
+            tx.execute("DELETE FROM catalog_items", [])?;
+            let mut distinct: HashSet<String> = HashSet::new();
+            for product in &products {
+                distinct.insert(product.sku.trim().to_ascii_lowercase());
+            }
+            if distinct.len() > crate::catalog::MAX_CATALOG_ITEMS {
+                return Err(StorageError::CatalogFull(crate::catalog::MAX_CATALOG_ITEMS));
+            }
+            let mut inserted = 0usize;
+            for (idx, product) in products.iter().enumerate() {
+                let order = i64::try_from(idx).unwrap_or(i64::MAX);
+                tx.execute(
+                    "DELETE FROM catalog_items WHERE lower(sku) = lower(?1)",
+                    params![product.sku],
+                )?;
+                insert_catalog_row_tx(&tx, product, order, now)?;
+                inserted += 1;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
+                 VALUES ('catalog_initialized', '1', ?1)",
+                params![now],
+            )?;
+            if let Some(ref url) = sheet_url {
+                tx.execute(
+                    "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
+                     VALUES ('sheet_csv_url', ?1, ?2)",
+                    params![url, now],
+                )?;
+            }
+            if record_sheet_sync {
+                tx.execute(
+                    "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
+                     VALUES ('sheet_last_sync_at', ?1, ?2)",
+                    params![now.to_string(), now],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
+                     VALUES ('sheet_last_sync_count', ?1, ?2)",
+                    params![inserted.to_string(), now],
+                )?;
+            }
+            let rev = bump_catalog_revision_tx(&tx, now)?;
+            let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
+            tx.commit()?;
+            Ok((inserted, snapshot))
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+
+    /// Atomically upsert a batch of products by SKU into SQLite `catalog_items`, enforcing
+    /// total distinct-SKU capacity before committing so updates remain allowed while over-capacity
+    /// additions fail cleanly without partial writes.
+    pub async fn upsert_catalog_items(
+        &self,
+        products: Vec<Product>,
+        seed_if_empty: Option<Vec<Product>>,
+    ) -> Result<(usize, CatalogSnapshot), StorageError> {
+        let conn = Arc::clone(&self.conn);
+        let now = unix_now_secs();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StorageError::Worker("database lock poisoned".to_owned()))?;
+            let tx = guard.transaction()?;
+            ensure_catalog_seeded_tx(&tx, seed_if_empty.as_deref(), now)?;
+
+            // Enforce resulting distinct-SKU capacity BEFORE mutating any row.
+            let mut distinct_skus: HashSet<String> = {
+                let mut stmt = tx.prepare("SELECT lower(sku) FROM catalog_items")?;
+                stmt.query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<HashSet<_>, _>>()?
+            };
+            for product in &products {
+                distinct_skus.insert(product.sku.trim().to_ascii_lowercase());
+            }
+            if distinct_skus.len() > crate::catalog::MAX_CATALOG_ITEMS {
+                return Err(StorageError::CatalogFull(crate::catalog::MAX_CATALOG_ITEMS));
+            }
+
+            let mut next_order: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM catalog_items",
+                [],
+                |row| row.get(0),
+            )?;
+
+            let mut count = 0usize;
+            for product in &products {
+                let existing: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT sku, sort_order FROM catalog_items WHERE lower(sku) = lower(?1)",
+                        params![product.sku],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((old_sku, order)) = existing {
+                    tx.execute("DELETE FROM catalog_items WHERE sku = ?1", params![old_sku])?;
+                    insert_catalog_row_tx(&tx, product, order, now)?;
+                } else {
+                    insert_catalog_row_tx(&tx, product, next_order, now)?;
+                    next_order = next_order.saturating_add(1);
+                }
+                count += 1;
+            }
+            let rev = bump_catalog_revision_tx(&tx, now)?;
+            let snapshot = read_catalog_snapshot_tx(&tx, rev, now)?;
+            validate_snapshot_export_size(&snapshot.items)?;
+            tx.commit()?;
+            Ok((count, snapshot))
+        })
+        .await
+        .map_err(|e| StorageError::Worker(e.to_string()))?
+    }
+}
+
+/// Enforce strict round-trip size agreement across Studio CRUD, Sheet CSV export, Studio CSV
+/// import, and Google Sheet sync: every stored managed catalog must serialize within
+/// `MAX_SHEET_CSV_BYTES` (2 MiB) AND its JSON-escaped import representation (including 6-byte
+/// `\u00XX` control-character escapes) plus envelope must fit inside `MAX_CSV_IMPORT_BODY_BYTES`,
+/// guaranteeing that any exported catalog can always be restored in a single operation.
+fn validate_snapshot_export_size(items: &[Product]) -> Result<(), StorageError> {
+    let csv = crate::catalog::export_sheet_csv(items).map_err(|e| {
+        StorageError::Worker(format!("catalog CSV serialization check failed: {e}"))
+    })?;
+    let json_import_bytes = crate::catalog::json_encoded_string_bytes(&csv)
+        .saturating_add(crate::catalog::MAX_CSV_IMPORT_JSON_ENVELOPE_BYTES);
+    if csv.len() > crate::catalog::MAX_SHEET_CSV_BYTES
+        || json_import_bytes > crate::catalog::MAX_CSV_IMPORT_BODY_BYTES
+    {
+        return Err(StorageError::CatalogSizeExceeded(
+            crate::catalog::MAX_SHEET_CSV_BYTES,
+        ));
+    }
+    Ok(())
+}
+
+fn bump_catalog_revision_tx(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<u64, StorageError> {
+    let current: u64 = tx
+        .query_row(
+            "SELECT value FROM merchant_settings WHERE key = 'catalog_revision'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    tx.execute(
+        "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
+         VALUES ('catalog_revision', ?1, ?2)",
+        params![next.to_string(), now],
+    )?;
+    Ok(next)
+}
+
+fn read_catalog_items_conn(conn: &Connection) -> Result<Vec<Product>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT sku, name, category, description, keywords, price, currency, stock, image_url, upi_link
+         FROM catalog_items
+         ORDER BY sort_order ASC, sku ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(Product {
+                sku: row.get(0)?,
+                name: row.get(1)?,
+                category: row.get(2)?,
+                description: row.get(3)?,
+                keywords: row.get(4)?,
+                price: row.get(5)?,
+                currency: row.get(6)?,
+                stock: row.get(7)?,
+                image_url: row.get(8)?,
+                upi_link: row.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn read_catalog_snapshot_conn(
+    conn: &Connection,
+    now: i64,
+) -> Result<CatalogSnapshot, StorageError> {
+    let items = read_catalog_items_conn(conn)?;
+    let revision: u64 = conn
+        .query_row(
+            "SELECT value FROM merchant_settings WHERE key = 'catalog_revision'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let has_sheet_source = conn
+        .query_row(
+            "SELECT value FROM merchant_settings WHERE key = 'sheet_csv_url'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|u| !u.trim().is_empty());
+    Ok(CatalogSnapshot {
+        items,
+        revision,
+        has_sheet_source,
+        synced_at: now,
+    })
+}
+
+fn read_catalog_snapshot_tx(
+    tx: &rusqlite::Transaction<'_>,
+    revision: u64,
+    now: i64,
+) -> Result<CatalogSnapshot, StorageError> {
+    let items = read_catalog_items_conn(tx)?;
+    let has_sheet_source = tx
+        .query_row(
+            "SELECT value FROM merchant_settings WHERE key = 'sheet_csv_url'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|u| !u.trim().is_empty());
+    Ok(CatalogSnapshot {
+        items,
+        revision,
+        has_sheet_source,
+        synced_at: now,
+    })
+}
+
+fn ensure_catalog_seeded_tx(
+    tx: &rusqlite::Transaction<'_>,
+    seed_if_empty: Option<&[Product]>,
+    now: i64,
+) -> Result<(), StorageError> {
+    let initialized: Option<String> = tx
+        .query_row(
+            "SELECT value FROM merchant_settings WHERE key = 'catalog_initialized'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if initialized.as_deref() == Some("1") {
+        return Ok(());
+    }
+    if let Some(seed) = seed_if_empty {
+        for (idx, product) in seed.iter().enumerate() {
+            let order = i64::try_from(idx).unwrap_or(i64::MAX);
+            tx.execute(
+                "INSERT OR IGNORE INTO catalog_items
+                 (sku, name, category, description, keywords, price, currency, stock, image_url, upi_link, sort_order, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    product.sku,
+                    product.name,
+                    product.category,
+                    product.description,
+                    product.keywords,
+                    product.price,
+                    product.currency,
+                    product.stock,
+                    product.image_url,
+                    product.upi_link,
+                    order,
+                    now
+                ],
+            )?;
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO merchant_settings (key, value, updated_at)
+         VALUES ('catalog_initialized', '1', ?1)",
+        params![now],
+    )?;
+    Ok(())
+}
+
+fn insert_catalog_row_tx(
+    tx: &rusqlite::Transaction<'_>,
+    product: &Product,
+    sort_order: i64,
+    now: i64,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO catalog_items
+         (sku, name, category, description, keywords, price, currency, stock, image_url, upi_link, sort_order, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            product.sku,
+            product.name,
+            product.category,
+            product.description,
+            product.keywords,
+            product.price,
+            product.currency,
+            product.stock,
+            product.image_url,
+            product.upi_link,
+            sort_order,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 fn migrate_legacy_processed_messages(conn: &Connection) -> Result<(), StorageError> {
